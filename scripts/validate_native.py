@@ -32,9 +32,10 @@ def source_hashes(root):
 
 
 def staging_home(home):
-    stage = (home / '.codex').resolve(strict=True)
+    stage = (home / '.codex').resolve()
     active = Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex'))).resolve()
     if stage in (active, (Path.home() / '.codex').resolve()): raise ValueError('Refuse active Codex home')
+    stage.resolve(strict=True)
     for name in ('auth.json', 'config.toml'):
         candidate = home / '.codex' / name
         if candidate.is_symlink(): raise ValueError('Refuse shared staging file symlink')

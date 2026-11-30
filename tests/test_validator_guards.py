@@ -1,8 +1,10 @@
 import importlib.util
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
@@ -44,6 +46,23 @@ class ValidatorGuards(unittest.TestCase):
 
     def test_active_home_refused(self):
         with self.assertRaises(ValueError): staging_home(Path.home())
+
+    def test_active_home_without_codex_directory_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td).resolve()
+            for active in (home / '.codex', home / 'custom-codex'):
+                with self.subTest(active=active), patch.object(Path, 'home', return_value=home), \
+                        patch.dict(os.environ, {'CODEX_HOME': str(active)}):
+                    with self.assertRaisesRegex(ValueError, '^Refuse active Codex home$'):
+                        staging_home(home)
+            self.assertFalse((home / '.codex').exists())
+
+    def test_isolated_staging_home_still_requires_codex_directory(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td).resolve()
+            with self.assertRaises(FileNotFoundError): staging_home(home)
+            (home / '.codex').mkdir()
+            self.assertEqual(staging_home(home), home)
 
     def test_activation_requires_observed_actions_not_model_claims(self):
         with self.assertRaises(RuntimeError):
