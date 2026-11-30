@@ -363,8 +363,21 @@ class GuardTests(unittest.TestCase):
                 self.assertIn('plan', result['hookSpecificOutput']['permissionDecisionReason'])
 
     def test_foreign_repository_binding_refused(self):
-        with self.assertRaises((ValueError, subprocess.SubprocessError)):
-            g.cli(argparse.Namespace(action='bind', state_dir=str(self.states), session=self.session, root='/private/tmp'))
+        foreign = self.base / 'foreign'; foreign.mkdir()
+        self.git(foreign, 'init', '-q')
+        before = self.state()
+        with self.assertRaisesRegex(ValueError, '^Task cannot move to another repository$'):
+            g.cli(argparse.Namespace(action='bind', state_dir=str(self.states), session=self.session, root=str(foreign)))
+        self.assertEqual(self.state(), before)
+
+    def test_missing_bind_path_is_blocked_by_cli(self):
+        before = self.state()
+        result = subprocess.run([sys.executable, '-m', 'workflow.guard', 'bind',
+            '--state-dir', str(self.states), '--session', self.session,
+            '--root', str(self.base / 'missing')], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['status'], 'BLOCKED')
+        self.assertEqual(self.state(), before)
 
 
 if __name__ == '__main__': unittest.main()
