@@ -93,7 +93,7 @@ class ExecutionEnvironmentTests(unittest.TestCase):
             with patch.dict(os.environ, {'PATH': '.'}):
                 result = run_lane(root, lane, Path(logs))
             self.assertEqual(result['status'], 'PASS')
-            self.assertEqual(result['environment']['command_executable'], str(tool))
+            self.assertEqual(result['environment']['command_executable'], str(tool.resolve()))
 
     def test_external_command_timeout_cannot_pass(self):
         with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as logs:

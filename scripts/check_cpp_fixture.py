@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+from xml.etree import ElementTree
 
 
 def source_hashes(root):
@@ -20,6 +21,24 @@ def source_hashes(root):
         if path.is_file():
             result[str(path.relative_to(root))] = hashlib.sha256(path.read_bytes()).hexdigest()
     return result
+
+
+def ctest_report(path):
+    try:
+        suite = ElementTree.parse(path).getroot()
+    except (OSError, ElementTree.ParseError, LookupError, ValueError):
+        return 0, False
+    if suite.tag != 'testsuite':
+        return 0, False
+    cases = suite.findall('testcase')
+    count = len(cases)
+    valid = (count > 0 and suite.get('tests') == str(count)
+             and all(suite.get(field) == '0' for field in ('failures', 'disabled', 'skipped'))
+             and suite.get('errors', '0') == '0'
+             and all(case.get('status') == 'run'
+                     and all(case.find(tag) is None for tag in ('failure', 'error', 'skipped'))
+                     for case in cases))
+    return count, valid
 
 
 def check(root, evidence, compiler='g++', profiles=('Debug', 'Release'),
@@ -41,7 +60,7 @@ def check(root, evidence, compiler='g++', profiles=('Debug', 'Release'),
     checks = []
     versions = {}
 
-    def run(argv, label, test=False):
+    def run(argv, label, junit=None):
         error = None
         try:
             process = subprocess.run(argv, cwd=root, capture_output=True, text=True,
@@ -60,13 +79,12 @@ def check(root, evidence, compiler='g++', profiles=('Debug', 'Release'),
         log.chmod(0o600)
         row = {'command': argv, 'cwd': str(root), 'exit_code': exit_code,
                'log': log.name, 'error': error}
-        if test:
-            summary = re.search(r'(\d+)% tests passed, (\d+) tests failed out of (\d+)', output)
-            row['test_count'] = int(summary[3]) if summary else 0
-            row['valid_tests'] = bool(summary and int(summary[1]) == 100
-                                      and int(summary[2]) == 0 and int(summary[3]) > 0
-                                      and not re.search(r'\*\*\*(Skipped|Not Run)', output)
-                                      and not (sanitizers and re.search(r'runtime error:|ERROR: AddressSanitizer', output)))
+        if junit is not None:
+            count, valid = ctest_report(junit)
+            row['junit'] = junit.name
+            row['test_count'] = count
+            row['valid_tests'] = valid and not (
+                sanitizers and re.search(r'runtime error:|ERROR: AddressSanitizer', output))
         checks.append(row)
         return row, output
 
@@ -89,8 +107,10 @@ def check(root, evidence, compiler='g++', profiles=('Debug', 'Release'),
             row, _ = run(['cmake', '--build', str(build), '--config', profile], profile.lower() + '-build')
             if row['exit_code'] != 0:
                 continue
+            label = profile.lower() + '-test'
+            junit = evidence / f'{len(checks):02d}-{label}.xml'
             run(['ctest', '--test-dir', str(build), '-C', profile, '--output-on-failure',
-                 '--no-tests=error', '--verbose'], profile.lower() + '-test', test=True)
+                 '--no-tests=error', '--verbose', '--output-junit', str(junit)], label, junit=junit)
     source_error = None
     try:
         after = source_hashes(root)
