@@ -13,6 +13,17 @@ spec = importlib.util.spec_from_file_location('cpp_checks', ROOT / 'scripts/chec
 checks = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(checks)
 
+PASS_REPORT = ('<testsuite tests="1" failures="0" disabled="0" skipped="0">'
+               '<testcase name="reservation_contract" status="run" />'
+               '</testsuite>')
+OLD_SUMMARY = '100% tests passed, 0 tests failed out of 1\n'
+
+
+def ctest_result(argv, stdout=OLD_SUMMARY, report=PASS_REPORT, *, returncode=0, stderr=''):
+    if report is not None and '--output-junit' in argv:
+        Path(argv[argv.index('--output-junit') + 1]).write_text(report)
+    return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
+
 
 class CppReceiptTests(unittest.TestCase):
     def run_fixture(self, behavior=None, **options):
@@ -25,9 +36,9 @@ class CppReceiptTests(unittest.TestCase):
                 result = behavior(argv, manifest) if behavior else None
                 if result is not None:
                     return result
-                output = ('100% tests passed, 0 tests failed out of 1\n'
-                          if '--output-on-failure' in argv else 'actual tool version\n')
-                return subprocess.CompletedProcess(argv, 0, output, '')
+                if '--output-on-failure' in argv:
+                    return ctest_result(argv)
+                return subprocess.CompletedProcess(argv, 0, 'actual tool version\n', '')
             with patch.object(checks.subprocess, 'run', side_effect=run):
                 result = checks.check(root, Path(td) / 'logs', **options)
             self.assertEqual(json.loads((Path(td) / 'logs/checks.json').read_text()), result)
@@ -37,7 +48,7 @@ class CppReceiptTests(unittest.TestCase):
     def test_nonzero_test_keeps_original_log_and_blocks(self):
         def fail(argv, manifest):
             if '--output-on-failure' in argv:
-                return subprocess.CompletedProcess(argv, 8, 'real assertion failed\n', 'original stderr\n')
+                return ctest_result(argv, 'real assertion failed\n', returncode=8, stderr='original stderr\n')
         result, logs = self.run_fixture(fail)
         self.assertEqual(result['status'], 'BLOCKED')
         self.assertIn('real assertion failed\noriginal stderr\n', logs)
@@ -45,25 +56,52 @@ class CppReceiptTests(unittest.TestCase):
     def test_zero_ctest_tests_blocks_success_exit(self):
         def empty(argv, manifest):
             if '--output-on-failure' in argv:
-                return subprocess.CompletedProcess(argv, 0, 'No tests were found!!!\n', '')
+                report = '<testsuite tests="0" failures="0" disabled="0" skipped="0" />'
+                return ctest_result(argv, 'No tests were found!!!\n', report)
         result, _ = self.run_fixture(empty)
         self.assertEqual(result['status'], 'BLOCKED')
+
+    def test_ctest_4_5_summary_passes_with_junit(self):
+        def new_summary(argv, manifest):
+            if '--output-on-failure' in argv:
+                return ctest_result(argv, '100% tests passed out of 1\n')
+        result, logs = self.run_fixture(new_summary)
+        self.assertEqual(result['status'], 'PASS')
+        self.assertEqual([row['test_count'] for row in result['checks'] if 'test_count' in row], [1, 1])
+        self.assertIn('100% tests passed out of 1\n', logs)
+
+    def test_missing_malformed_or_inconsistent_junit_blocks_success_exit(self):
+        unknown_encoding = '<?xml version="1.0" encoding="unknown"?>'
+        unsupported_encoding = '<?xml version="1.0" encoding="shift_jis"?>'
+        for report in (None, '<testsuite', unknown_encoding + PASS_REPORT,
+                       unsupported_encoding + PASS_REPORT,
+                       PASS_REPORT.replace('tests="1"', 'tests="2"')):
+            with self.subTest(report=report):
+                def invalid(argv, manifest):
+                    if '--output-on-failure' in argv:
+                        return ctest_result(argv, report=report)
+                result, _ = self.run_fixture(invalid)
+                self.assertEqual(result['status'], 'BLOCKED')
 
     def test_ubsan_diagnostic_with_zero_exit_cannot_pass(self):
         def warning(argv, manifest):
             if '--output-on-failure' in argv:
-                return subprocess.CompletedProcess(argv, 0,
-                    'runtime error: signed integer overflow\n100% tests passed, 0 tests failed out of 1\n', '')
+                return ctest_result(argv, 'runtime error: signed integer overflow\n' + OLD_SUMMARY)
         result, _ = self.run_fixture(warning, sanitizers=True)
         self.assertEqual(result['status'], 'BLOCKED')
 
-    def test_skipped_ctest_is_missing_behavior_evidence(self):
-        def skipped(argv, manifest):
-            if '--output-on-failure' in argv:
-                return subprocess.CompletedProcess(argv, 0,
-                    '1/1 Test #1: reservation ***Skipped\n100% tests passed, 0 tests failed out of 1\n', '')
-        result, _ = self.run_fixture(skipped)
-        self.assertEqual(result['status'], 'BLOCKED')
+    def test_ctest_nonpassing_cases_block_despite_success_exit(self):
+        for case in ('<testcase status="notrun"><skipped /></testcase>',
+                     '<testcase status="disabled" />',
+                     '<testcase status="run"><failure /></testcase>',
+                     '<testcase status="run"><error /></testcase>'):
+            with self.subTest(case=case):
+                def nonpassing(argv, manifest):
+                    if '--output-on-failure' in argv:
+                        report = PASS_REPORT.replace('<testcase name="reservation_contract" status="run" />', case)
+                        return ctest_result(argv, report=report)
+                result, _ = self.run_fixture(nonpassing)
+                self.assertEqual(result['status'], 'BLOCKED')
 
     def test_symlink_introduced_by_command_keeps_blocked_receipt(self):
         def escape(argv, manifest):
@@ -128,9 +166,9 @@ class CppReceiptTests(unittest.TestCase):
                 is_mutant = 'fault-source-' in str(kwargs['cwd'])
                 if is_mutant and '--build' in argv:
                     return subprocess.CompletedProcess(argv, 2, 'compiler error\n', '')
-                output = ('100% tests passed, 0 tests failed out of 1\n'
-                          if '--output-on-failure' in argv else 'actual tool version\n')
-                return subprocess.CompletedProcess(argv, 0, output, '')
+                if '--output-on-failure' in argv:
+                    return ctest_result(argv)
+                return subprocess.CompletedProcess(argv, 0, 'actual tool version\n', '')
             with patch.object(checks.subprocess, 'run', side_effect=run):
                 result = checks.check(root, Path(td) / 'logs', probe_faults=True)
             self.assertEqual(result['status'], 'BLOCKED')
