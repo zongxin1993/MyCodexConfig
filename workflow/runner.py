@@ -10,6 +10,7 @@ import time
 import uuid
 from pathlib import Path
 from .snapshot import snapshot
+from .environment import execution_environment
 
 def run_lane(root, lane, output):
     root = Path(root).resolve(strict=True); output = Path(output).resolve()
@@ -20,7 +21,8 @@ def run_lane(root, lane, output):
                 relative == 'docs/superpowers/evidence' or relative.startswith('docs/superpowers/evidence/')):
             raise ValueError('Output must be outside source snapshot')
     output.mkdir(parents=True, exist_ok=True)
-    before = snapshot(root); start = time.time(); code = None; text = ''; reason = ''
+    before = snapshot(root); environment = execution_environment(root, lane)
+    start = time.time(); code = None; text = ''; reason = ''
     process = None
     try:
         process = subprocess.Popen(lane['argv'], cwd=root, stdout=subprocess.PIPE,
@@ -45,13 +47,18 @@ def run_lane(root, lane, output):
             if any(type(v) is not int or v < 0 for v in [count, skipped, failures]): raise ValueError()
         except (ValueError, KeyError, TypeError):
             count = 0; reason = 'missing/invalid structured result'
+    elif lane['parser'] == 'exitcode':
+        # One executed command, not a fabricated count of test cases.
+        count = int(code is not None)
+        failures = int(code != 0)
     else: reason = 'unsupported result parser'
     if code != 0 or count < lane['min_checks'] or skipped or failures: reason = reason or 'failed/skipped/empty checks'
     if before['id'] != after['id']: reason = 'source changed during verification'
+    if environment != execution_environment(root, lane): reason = 'execution environment changed during verification'
     log = output / (lane['id'] + '-' + uuid.uuid4().hex + '.log')
     log.write_text(text); log.chmod(0o600)
     return {'id': lane['id'], 'status': 'FAIL' if reason else 'PASS', 'reason': reason,
             'command': lane['argv'], 'cwd': str(root), 'exit_code': code, 'checks': count,
             'skipped': skipped, 'failures': failures, 'started': start, 'finished': time.time(),
-            'runtime': platform.python_version(), 'before': before['id'], 'after': after['id'],
+            'runtime': platform.python_version(), 'environment': environment, 'before': before['id'], 'after': after['id'],
             'log': str(log), 'log_sha256': hashlib.sha256(log.read_bytes()).hexdigest()}

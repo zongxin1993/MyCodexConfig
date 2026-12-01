@@ -1,0 +1,3 @@
+[workspace]
+members = ["front", "core", "storage"]
+resolver = "2"

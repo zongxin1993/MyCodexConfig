@@ -29,7 +29,8 @@
           "parser": {
             "enum": [
               "unittest",
-              "json"
+              "json",
+              "exitcode"
             ],
             "type": "string"
           },

@@ -9,6 +9,7 @@ import shlex
 from pathlib import Path
 import subprocess
 import sys
+import tomllib
 
 
 FIXTURE_REQUIREMENTS = (
@@ -80,6 +81,17 @@ def session_skill_reads(home, session):
         try: event = json.loads(line)
         except ValueError: continue
         value = event.get('payload', {})
+        if event.get('type') == 'event_msg' and value.get('type') == 'item_completed':
+            item = value.get('item', {})
+            output = item.get('aggregated_output', '')
+            if (item.get('type') == 'CommandExecution' and item.get('status') == 'completed'
+                    and item.get('exit_code') == 0 and isinstance(output, str) and content in output
+                    and any(part.get('type') == 'read' and part.get('path') == str(skill)
+                            for part in item.get('parsed_cmd', []) if isinstance(part, dict))):
+                reads.append({'call_id': item['id'], 'command': item.get('command'),
+                              'skill_sha256': hashlib.sha256(skill.read_bytes()).hexdigest(),
+                              'output_sha256': hashlib.sha256(output.encode()).hexdigest(),
+                              'receipt_kind': 'completed-native-command'})
         if event.get('type') != 'response_item': continue
         if value.get('type') == 'function_call' and value.get('name') in ('exec_command', 'functions.exec_command'):
             try: args = json.loads(value.get('arguments', '{}'))
@@ -112,14 +124,23 @@ def session_skill_reads(home, session):
 def activation(result, expected):
     # A paired source-read receipt is required; prose and command names alone are insufficient.
     loaded = bool(result.get('skill_read_receipts'))
-    native = any(a.get('type') == 'mcp_tool_call' and a.get('server') == 'quality'
-                 and a.get('tool') == 'quality_info' and a.get('status') == 'completed'
-                 and not a.get('error') for a in result.get('actions', []))
+    calls = [a for a in result.get('actions', []) if a.get('type') == 'mcp_tool_call'
+             and a.get('server') == 'quality' and a.get('tool') == 'quality_info']
+    def successful(action):
+        payload = action.get('result')
+        if (action.get('status') != 'completed' or action.get('error') or not isinstance(payload, dict)
+                or payload.get('isError') or payload.get('error')): return False
+        info = payload.get('structured_content', payload.get('structuredContent'))
+        return (isinstance(info, dict) and isinstance(info.get('projects'), list)
+                and isinstance(info.get('resources'), list) and isinstance(info.get('project_profiles'), dict)
+                and info.get('registration_only_writes') is True and info.get('tools_read_only') is False)
+    native = any(successful(action) for action in calls)
     if expected and not (loaded and native):
         raise RuntimeError('Implicit skill/native MCP activation unverified in session events')
-    if not expected and (loaded or native):
+    if not expected and (loaded or calls):
         raise RuntimeError('Bounded simple request unexpectedly activated engineering workflow')
     return {'skill_read_observed': loaded, 'session_native_mcp_observed': native,
+            'quality_call_attempted': bool(calls),
             'scope': 'CLI session only; Desktop unverified'}
 
 
@@ -137,10 +158,14 @@ def call(home, root, evidence, name, prompt, session=None, readonly=False, isola
         for key in ('OPENAI_API_KEY', 'CODEX_API_KEY'):
             env.pop(key, None)
     argv = ['codex', 'exec', '-C', str(root), '-s', 'read-only' if readonly else 'workspace-write',
-            '-c', 'model_reasoning_effort="low"', '-c', 'mcp_servers.context7.enabled=false']
+            '-c', 'model_reasoning_effort="low"']
+    config_path = home / '.codex/config.toml'
+    config = tomllib.loads(config_path.read_text()) if config_path.exists() else {}
+    if 'context7' in config.get('mcp_servers', {}):
+        argv += ['-c', 'mcp_servers.context7.enabled=false']
     if isolated_auth: argv += ['-c', 'cli_auth_credentials_store="file"']
     if session: argv += ['resume', '--json', session, '-']
-    else: argv += ['--trust', '--json', '-']
+    else: argv += ['--skip-git-repo-check', '--json', '-']
     path = evidence / (name + '.jsonl')
     with path.open('w') as out:
         os.chmod(path, 0o600)

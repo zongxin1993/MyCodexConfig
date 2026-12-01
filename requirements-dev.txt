@@ -1,0 +1,4 @@
+# Optional generated-state checks only; the installed runtime remains stdlib-only.
+hypothesis==6.170.27
+sortedcontainers==2.4.0
+PyYAML==6.0.4

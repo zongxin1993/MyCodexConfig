@@ -7,6 +7,7 @@ from .contract import digest, contract_id
 from .runner import run_lane
 from .snapshot import snapshot
 from .files import safe_quality_dir, atomic_json
+from .environment import execution_environment
 
 def collect_evidence(root, contract, policy, output):
     lock_path = safe_quality_dir(root) / 'run.lock'
@@ -25,7 +26,8 @@ def _collect(root, contract, policy, output):
     index = json.loads(latest.read_text()) if latest.exists() else {}
     index[key] = run_id
     # Publish the latest attempt BEFORE execution: interrupted attempts invalidate old PASS.
-    atomic_json(runs / (run_id + '-started.json'), {'run_id': run_id, 'contract_id': contract_id(contract), 'policy_id': digest(policy)})
+    atomic_json(runs / (run_id + '-started.json'), {'run_id': run_id, 'contract_id': contract_id(contract),
+        'policy_id': digest(policy), 'environment_recorded': True})
     atomic_json(latest, index)
     lanes = [run_lane(root, lane, output) for lane in policy['lanes']]
     result = {'version': 1, 'run_id': run_id, 'contract_id': contract_id(contract), 'policy_id': digest(policy),
@@ -48,6 +50,17 @@ def validate_evidence(root, contract, policy, evidence):
         if latest.get(key) != evidence['run_id']: errors.append('Evidence is not the latest verification attempt')
         receipt = folder / (evidence['run_id'] + '.json')
         if receipt.is_symlink() or json.loads(receipt.read_text()) != evidence: errors.append('Run receipt mismatch')
+        started = folder / (evidence['run_id'] + '-started.json')
+        if started.is_symlink(): raise ValueError('Symlink attempt receipt')
+        attempt = json.loads(started.read_text())
+        if (not isinstance(attempt, dict) or
+                any(attempt.get(k) != expected for k, expected in (
+                    ('run_id', evidence['run_id']), ('contract_id', evidence['contract_id']),
+                    ('policy_id', evidence['policy_id']))) or
+                ('environment_recorded' in attempt and type(attempt['environment_recorded']) is not bool)):
+            raise ValueError('Malformed verification attempt receipt')
+        if attempt.get('environment_recorded') and any('environment' not in lane for lane in evidence['lanes']):
+            errors.append('Missing execution environment in new run receipt')
     except (OSError, ValueError, KeyError): errors.append('Missing/invalid verification attempt receipt')
     ids = [l['id'] for l in evidence['lanes']]
     if len(ids) != len(set(ids)): errors.append('Duplicate lane evidence')
@@ -63,6 +76,11 @@ def validate_evidence(root, contract, policy, evidence):
             if lane['status'] != 'PASS' or lane['exit_code'] != 0 or lane['checks'] < config['min_checks'] or lane['skipped'] or lane['failures']:
                 errors.append('Lane did not pass: ' + lane['id'])
         if lane['command'] != config['argv'] or lane['cwd'] != str(Path(root).resolve()): errors.append('Command/cwd mismatch')
+        if 'environment' in lane:
+            try:
+                if lane['environment'] != execution_environment(root, config):
+                    errors.append('Execution environment changed: ' + lane['id'])
+            except (OSError, ValueError): errors.append('Execution environment unavailable: ' + lane['id'])
         if lane['before'] != current or lane['after'] != current: errors.append('Lane tested different bytes')
         try:
             p = Path(lane['log'])

@@ -1,0 +1,5 @@
+interface:
+  display_name: "Codex C++ Workflow"
+  short_description: "C/C++ verification with repository rules and native evidence"
+policy:
+  allow_implicit_invocation: true

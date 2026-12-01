@@ -14,7 +14,11 @@ If quality tools are absent, report the missing capability and read the same fix
 
 For Rust changes, load codex-rust-workflow and its review reference to select relevant Cargo and semantic evidence.
 
+For C/C++ changes, load the native verification instructions in codex-cpp-workflow. Check actual compiler/configuration/standard/ABI, test discovery and assertion behavior in optimized builds. Python harness tests and sanitizer-enabled compilation alone do not prove native behavior or sanitizer runtime checks.
+
 Check four axes: requirement/AC realization; module responsibilities/dependency direction/error semantics; test validity and missing failure/boundary cases; source-bound evidence and regression risk. Context7 resolves current third-party API details when actually needed; do not send private source/secrets as a documentation query.
+
+For ambiguous requirements, compare approved examples, counterexamples, decision tables and assumption sources against the implementation; a well-formed clarification object does not prove user intent. For generated tests inspect the independent oracle and saved counterexample. For mutation evidence distinguish assertion kills from broken baselines, tool errors and timeouts. For external analyzers verify their failing-exit configuration and actual result counts. For environment-sensitive evidence inspect toolchain/platform/lockfile provenance and disclose what the recorded fingerprint does not cover.
 
 For each actionable finding return stable ID, priority P0..P3, exact file/line, triggering input, observed/expected behavior, affected callers/data/users, evidence and confidence; include urgency/defer consequences, repair benefit, estimated cost and regression risk. Explain scoring. Use the repository rubric first; otherwise use a local decision aid: risk = impact(1..5) * likelihood(1..5), fix value = risk * confidence(0..1) / effort(1..5). This is a project heuristic, not a CVSS certification. Security findings may use the applicable official security standard only when enough facts exist.
 

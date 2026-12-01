@@ -2,9 +2,10 @@ name: tests
 on: [push, pull_request]
 jobs:
   unittest:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       matrix:
+        os: [ubuntu-latest, macos-latest]
         python: ['3.11', '3.12', '3.13']
     steps:
       - uses: actions/checkout@v4
@@ -12,9 +13,50 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m unittest discover -s tests -v
+  generated-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m unittest discover -s checks -p test_guard_properties.py -v
+      - run: python scripts/check_guard_mutations.py
+  architecture-native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: rustup toolchain install stable --profile minimal
+      - run: rustup default stable
+      - run: python -m unittest discover -s tests -p test_architecture.py -v
+        env:
+          ARCHITECTURE_NATIVE: '1'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: architecture-native-evidence
+          path: /tmp/vnext-architecture-*
   rust-fixture:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
       - run: python3 scripts/check_rust_fixture.py --root examples/rust-reservation --evidence /tmp/rust-evidence
+      - run: python3 scripts/check_rust_mutations.py --root examples/rust-reservation --evidence /tmp/rust-mutations
+  cpp-fixture:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        compiler: [g++, clang++]
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/check_cpp_fixture.py --root examples/cpp-reservation --evidence /tmp/cpp-evidence --compiler '${{ matrix.compiler }}' --probe-faults
+  cpp-sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/check_cpp_fixture.py --root examples/cpp-reservation --evidence /tmp/cpp-sanitizers --compiler g++ --sanitizers --probe-faults

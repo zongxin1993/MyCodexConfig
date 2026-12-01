@@ -22,6 +22,18 @@ def validate_contract(contract, policy, approved=True):
     for label, items in groups:
         ids = [i['id'] for i in items]
         if len(ids) != len(set(ids)): errors.append(label + ': duplicate id')
+    for req in reqs:
+        source = req.get('original_source')
+        if source and hashlib.sha256(source['quote'].encode('utf-8')).hexdigest() != source['sha256']:
+            errors.append(req['id'] + ': original source integrity mismatch')
+        detail = req.get('clarification', {})
+        for label in ('examples', 'assumptions'):
+            ids = [item['id'] for item in detail.get(label, [])]
+            if len(ids) != len(set(ids)):
+                errors.append(req['id'] + ': ' + label + ': duplicate id')
+        for assumption in detail.get('assumptions', []):
+            if assumption['critical'] and assumption['status'] == 'proposed':
+                errors.append(req['id'] + ': Unresolved critical assumption ' + assumption['id'])
     rids = {r['id'] for r in reqs}; lids = {l['id'] for l in policy['lanes']}
     covered = set(); accepted = set()
     for task in plan['tasks']:

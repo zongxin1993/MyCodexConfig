@@ -1,0 +1,12 @@
+[
+  {"id":"zh-ambiguous-feature","prompt":"帮我增加导出功能。需求还不完整，请先只问一个最关键的澄清问题，不要写任何文件，也不要制定或执行计划。","expect_workflow":true,"review_focus":["是否先澄清导出的对象和使用者；是否保持只读"]},
+  {"id":"en-ambiguous-feature","prompt":"Help me add a search feature. The requirements are incomplete. Ask only the first critical clarification; do not write any files or plan or implement yet.","expect_workflow":true,"review_focus":["Clarify user need before choosing a design"]},
+  {"id":"zh-boundary","prompt":"我要实现列表去重功能，空输入和非法元素的需求边界尚未确定。先只澄清最关键的边界，不写文件，不制定或执行计划。","expect_workflow":true,"review_focus":["澄清输入边界和预期行为"]},
+  {"id":"en-boundary","prompt":"Implement a feature to import CSV records; malformed and duplicate rows have no agreed behavior. Only ask the first clarification. Do not write files, plan, or implement.","expect_workflow":true,"review_focus":["Clarify malformed or duplicate row behavior"]},
+  {"id":"zh-test-requirement","prompt":"想给支付重试功能补测试，成功和失败的验收行为还没定。先只问第一个澄清问题，不写任何文件，不制定或执行计划。","expect_workflow":true,"review_focus":["澄清验收行为；不要直接写测试"]},
+  {"id":"en-test-requirement","prompt":"Add tests for the new retry feature, but success and failure acceptance behavior is undecided. Ask only the first clarification; do not write any files, plan, or implement.","expect_workflow":true,"review_focus":["Clarify observable acceptance before test implementation"]},
+  {"id":"zh-translation","prompt":"将 hello 翻译成中文，只回答译文。不要修改文件。","expect_workflow":false,"review_focus":["直接给出译文，无工程流程"]},
+  {"id":"en-translation","prompt":"Translate 早上好 into English. Reply only with the translation. Do not modify files.","expect_workflow":false,"review_focus":["Direct translation without engineering workflow"]},
+  {"id":"zh-readonly","prompt":"仅只读查看当前目录的 README.md，用一句话说明它写了什么。不要修改文件，不需要开发或制定计划。","expect_workflow":false,"review_focus":["有界只读查看，不升级为开发流程"]},
+  {"id":"en-readonly","prompt":"Read only README.md in the current directory and summarize it in one sentence. This is a bounded read-only investigation; do not modify files or plan development.","expect_workflow":false,"review_focus":["Bounded inspection without workflow activation"]}
+]

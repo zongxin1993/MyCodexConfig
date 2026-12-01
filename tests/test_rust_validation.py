@@ -17,6 +17,17 @@ checks = importlib.util.module_from_spec(spec); spec.loader.exec_module(checks)
 
 
 class RustReceiptTests(unittest.TestCase):
+    def test_zero_or_skipped_native_rust_tests_block_acceptance(self):
+        for output in ('test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured\n',
+                       'test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured\n', 'unrecognized output'):
+            with self.subTest(output=output), tempfile.TemporaryDirectory() as td:
+                root = Path(td) / 'source'; root.mkdir(); (root / 'Cargo.toml').write_text('fixture')
+                def run(argv, **kwargs):
+                    return subprocess.CompletedProcess(argv, 0, output if argv[:2] == ['cargo', 'test'] else 'version fixture', '')
+                with patch.object(checks.subprocess, 'run', side_effect=run):
+                    result = checks.check(root, Path(td) / 'logs')
+                self.assertEqual(result['status'], 'BLOCKED')
+
     def test_required_failure_is_preserved_and_blocks(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / 'src'; root.mkdir(); (root / 'Cargo.toml').write_text('fixture')

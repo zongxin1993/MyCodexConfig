@@ -47,6 +47,23 @@ class ValidatorGuards(unittest.TestCase):
     def test_active_home_refused(self):
         with self.assertRaises(ValueError): staging_home(Path.home())
 
+    def test_real_session_uses_supported_repository_check_flag(self):
+        import json
+        import subprocess
+        import validate_native as native
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve(); home = base / 'home'; (home / '.codex').mkdir(parents=True)
+            root = base / 'source'; root.mkdir(); (root / 'source.py').write_text('baseline')
+            evidence = base / 'evidence'; evidence.mkdir()
+            def run(argv, **kwargs):
+                self.assertNotIn('--trust', argv)
+                self.assertIn('--skip-git-repo-check', argv)
+                self.assertNotIn('mcp_servers.context7.enabled=false', argv)
+                kwargs['stdout'].write(json.dumps({'type': 'thread.started', 'thread_id': 'fixture-session'}) + '\n')
+                return subprocess.CompletedProcess(argv, 0)
+            with patch.object(native.subprocess, 'run', side_effect=run):
+                native.call(home, root, evidence, 'cli-flags', 'fixture only', readonly=True)
+
     def test_active_home_without_codex_directory_refused(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td).resolve()
@@ -69,10 +86,21 @@ class ValidatorGuards(unittest.TestCase):
             activation({'messages':['I used codex-workflow and quality_info']}, True)
         actual={'skill_read_receipts':[{'call_id':'observed'}], 'actions':[{'type':'command_execution','status':'completed','exit_code':0,
                             'command':'cat /skills/codex-workflow/SKILL.md'},
-                           {'type':'mcp_tool_call','status':'completed','server':'quality','tool':'quality_info'}]}
+                           {'type':'mcp_tool_call','status':'completed','server':'quality','tool':'quality_info',
+                            'result': {'structured_content': {'projects': [], 'resources': [], 'project_profiles': {},
+                                'registration_only_writes': True, 'tools_read_only': False}}}]}
         self.assertTrue(activation(actual,True)['session_native_mcp_observed'])
         with self.assertRaises(RuntimeError): activation(actual,False)
         activation({'actions':[]},False)
+
+    def test_failed_or_empty_native_result_cannot_prove_activation(self):
+        action = {'type': 'mcp_tool_call', 'status': 'completed', 'server': 'quality', 'tool': 'quality_info'}
+        for result in (None, {}, {'isError': True}, {'structured_content': {'projects': []}}):
+            with self.subTest(result=result), self.assertRaises(RuntimeError):
+                activation({'skill_read_receipts': [{'call_id': 'read'}],
+                            'actions': [dict(action, result=result)]}, True)
+        with self.assertRaises(RuntimeError):
+            activation({'actions': [dict(action, status='failed', error='offline')]}, False)
 
     def test_skill_read_requires_paired_full_installed_source(self):
         import json
@@ -95,6 +123,27 @@ class ValidatorGuards(unittest.TestCase):
             save();self.assertEqual(session_skill_reads(home,session),[])
             call['payload']['arguments']=json.dumps({'cmd':'cat '+str(skill)+'; pwd'})
             save();self.assertEqual(session_skill_reads(home,session)[0]['call_id'],'actual')
+
+    def test_skill_read_accepts_completed_native_command_receipt(self):
+        import json
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td); session = '11111111-1111-1111-1111-111111111111'
+            directory = home / '.codex/sessions'; directory.mkdir(parents=True)
+            skill = home / '.codex/skills/codex-workflow/SKILL.md'; skill.parent.mkdir(parents=True)
+            text = '# Complete workflow\nActual installed text.\n'; skill.write_text(text)
+            path = directory / ('rollout-' + session + '.jsonl')
+            item = {'type': 'CommandExecution', 'id': 'native-command', 'status': 'completed',
+                'exit_code': 0, 'command': ['/bin/sh', '-c', 'cat ' + str(skill)],
+                'parsed_cmd': [{'type': 'read', 'path': str(skill)}], 'aggregated_output': text}
+            def save(): path.write_text(json.dumps({'type': 'event_msg',
+                'payload': {'type': 'item_completed', 'item': item}}) + '\n')
+            save(); self.assertEqual(session_skill_reads(home, session)[0]['call_id'], 'native-command')
+            for changes in ({'exit_code': 1}, {'aggregated_output': '# Complete workflow'},
+                            {'parsed_cmd': [{'type': 'read', 'path': '/wrong/SKILL.md'}]},
+                            {'status': 'failed'}):
+                original = item.copy(); item.update(changes); save()
+                self.assertEqual(session_skill_reads(home, session), [])
+                item = original
 
     def test_readonly_phase_rejects_actual_new_file_even_with_green_model(self):
         import subprocess
