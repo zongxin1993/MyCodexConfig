@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+import stat
 import subprocess
 import sys
 import time
@@ -19,7 +20,9 @@ if __package__ in (None, ''):
 from workflow.snapshot import snapshot
 
 VERSION = 1
+CHECK_LOG_VERSION = 2
 MAX_BYTES = 2_000_000
+MAX_CHECKS = 12
 REVIEW_PREFIX = 'MYCODEX_REVIEW '
 DEV = re.compile(r'implement|fix|refactor|develop|add .*(?:function|feature|test)|实现|开发|修复|重构|增加.*(?:功能|测试)|按.*方案.*实施', re.I)
 READONLY = re.compile(r'^(?:只读|先只|评估|调研|解释|翻译|translate|explain|read.only|review only)', re.I)
@@ -33,7 +36,18 @@ RECEIPT_KEYS = {'kind', 'subject', 'verdict', 'findings', 'closed', 'request'}
 
 
 def digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    try:
+        data = json.dumps(value, sort_keys=True, ensure_ascii=False).encode()
+    except RecursionError as exc:
+        raise ValueError('JSON nesting limit exceeded') from exc
+    return hashlib.sha256(data).hexdigest()
+
+
+def decode_json(data):
+    try:
+        return json.loads(data)
+    except RecursionError as exc:
+        raise ValueError('JSON nesting limit exceeded') from exc
 
 
 def safe(path):
@@ -51,11 +65,25 @@ def codex_home(directory):
     return None
 
 
-def load(path):
-    path = safe(path)
-    if path.stat().st_size > MAX_BYTES:
+def read_artifact(path):
+    fd = os.open(safe(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('State/artifact is not a regular file')
+        if info.st_size > MAX_BYTES:
+            raise ValueError('State/artifact too large')
+        with os.fdopen(fd, 'rb', closefd=False) as stream:
+            raw = stream.read(MAX_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_BYTES:
         raise ValueError('State/artifact too large')
-    return json.loads(path.read_text())
+    return raw
+
+
+def load(path):
+    return decode_json(read_artifact(path).decode('utf-8'))
 
 
 def atomic(path, value):
@@ -64,14 +92,15 @@ def atomic(path, value):
     if len(data) > MAX_BYTES:
         raise ValueError('State size limit')
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp = path.with_name('.' + path.name + '.' + str(os.getpid()))
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.{secrets.token_hex(8)}')
     try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, 'wb') as out:
             out.write(data); out.flush(); os.fsync(out.fileno())
         os.replace(tmp, path)
     finally:
-        if tmp.exists(): tmp.unlink()
+        tmp.unlink(missing_ok=True)
+    return data
 
 
 def git(root, *args):
@@ -96,19 +125,29 @@ class Store:
         self.key = hashlib.sha256(session.encode()).hexdigest()
         self.path = self.directory / (self.key + '.json')
 
+    def check_log(self, run, index):
+        if not isinstance(run, str) or not re.fullmatch(r'[0-9a-f]{32}', run):
+            raise ValueError('Invalid check run ID')
+        return self.directory / 'logs' / f'{self.key}-{run}-{index}.json'
+
     @contextmanager
-    def locked(self):
+    def locked(self, *, wait_for_release=False):
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         lock = safe(self.directory / (self.key + '.lock'))
         fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, 'a') as stream:
-            deadline = time.monotonic() + 3
-            while True:
-                try:
-                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB); break
-                except BlockingIOError:
-                    if time.monotonic() > deadline: raise ValueError('Guard state busy')
-                    time.sleep(.02)
+            if wait_for_release:
+                fcntl.flock(stream, fcntl.LOCK_EX)
+            else:
+                deadline = time.monotonic() + 3
+                while True:
+                    try:
+                        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() > deadline:
+                            raise ValueError('Guard state busy')
+                        time.sleep(.02)
             state = load(self.path) if self.path.exists() else None
             yield state
             if state is not None: atomic(self.path, state)
@@ -130,16 +169,29 @@ def valid_root(state, path):
     return fact
 
 
-def plan_current(state):
+def current_checks(state):
     plan = state.get('plan')
-    if not plan: return False
+    if not plan:
+        return None
     try:
-        return plan_digest(plan, load(plan['checks_file'])) == plan['hash']
-    except (OSError, ValueError): return False
+        checks = load(plan['checks_file'])
+        if plan_digest(plan, checks) == plan['hash']:
+            return checks
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def plan_current(state):
+    return current_checks(state) is not None
+
+
+def plan_text(path):
+    return read_artifact(path).decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
 
 
 def plan_digest(plan, checks):
-    return digest({'text': safe(plan['file']).read_text(), 'checks': checks})
+    return digest({'text': plan_text(plan['file']), 'checks': checks})
 
 
 def source_id(state):
@@ -147,6 +199,13 @@ def source_id(state):
     valid_root(state, state['worktree'])
     if not identity(state['worktree'])['isolated']: raise ValueError('Worktree no longer isolated')
     return snapshot(state['worktree'])['id']
+
+
+def current_source(state):
+    try:
+        return source_id(state)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return None
 
 
 def finding_openers(reviews, kind):
@@ -165,7 +224,7 @@ def open_findings(reviews, kind):
     return set(finding_openers(reviews, kind))
 
 
-def pending(state, final=False):
+def pending(state):
     reasons = []
     if not state.get('skill_read'): reasons.append('read codex-workflow SKILL.md completely')
     if not state.get('plan'): reasons.append('record requirements, plan and check commands with guard plan')
@@ -181,28 +240,115 @@ def pending(state, final=False):
         reasons.append('obtain independent plan review bound to current plan hash')
     opened = open_findings(reviews, 'plan')
     if opened: reasons.append('independently close plan findings: ' + ','.join(sorted(opened)))
-    if final:
-        try: sid = source_id(state)
-        except (ValueError, OSError, subprocess.SubprocessError): sid = None
-        test = state.get('test')
-        if (not sid or not test or test.get('status') != 'complete' or test['source'] != sid
-                or test['plan'] != plan.get('hash') or test['exit_code'] != 0):
-            reasons.append('run approved checks on current source using guard check')
-        if test and test.get('status') == 'complete':
-            try:
-                for log in test['logs']:
-                    path = safe(log['file']); value = load(path)
-                    if hashlib.sha256(path.read_bytes()).hexdigest() != log['hash'] or value['source'] != sid or value['exit_code'] != 0:
-                        raise ValueError('Changed check log')
-            except (ValueError, OSError, KeyError): reasons.append('test log integrity failure')
-        current = [r for r in reviews if r['kind'] == 'code' and r['subject'] == sid
-                   and r.get('plan') == plan.get('hash') and r.get('run') == (test or {}).get('run')
-                   and r.get('worktree') == state.get('worktree')]
-        if not current or current[-1]['verdict'] != 'PASS': reasons.append('obtain independent code review on current source')
-        opened = open_findings(reviews, 'code')
-        if opened: reasons.append('repair, retest and independently close findings: ' + ','.join(sorted(opened)))
     if state.get('review_identity_unavailable'):
         reasons.append('native review dispatch result lacks the actual agent ID required to bind the receipt')
+    return reasons
+
+
+def check_log_outcome(test, store, worktree, checks, *, complete):
+    logs = test['logs']
+    code = test['exit_code']
+    if not isinstance(logs, list) or (complete and type(code) is not int):
+        raise ValueError('Invalid check result')
+    count = len(checks) if checks is not None else None
+    legacy = 'log_version' not in test
+    if not legacy and test['log_version'] != CHECK_LOG_VERSION:
+        raise ValueError('Invalid check log format')
+    if not legacy and complete:
+        recorded_count = test['command_count']
+        if (type(recorded_count) is not int or not 1 <= recorded_count <= MAX_CHECKS
+                or (count is not None and recorded_count != count)):
+            raise ValueError('Invalid check command count')
+        count = recorded_count
+    if count is not None and len(logs) > count:
+        raise ValueError('Unexpected check logs')
+
+    log_exit = 0
+    timed_out = None
+    for index, log in enumerate(logs):
+        path = store.check_log(test['run'], index)
+        if log_exit or log['file'] != str(path):
+            raise ValueError('Unexpected check log path or sequence')
+        raw = read_artifact(path)
+        if hashlib.sha256(raw).hexdigest() != log['hash']:
+            raise ValueError('Changed check log')
+        value = decode_json(raw)
+        log_exit = value['exit_code']
+        timed_out = value.get('timed_out')
+        argv = value['argv']
+        if legacy:
+            if any(key in value for key in ('run', 'index', 'timed_out')):
+                raise ValueError('Unexpected versioned log in legacy check run')
+        elif (value['run'] != test['run'] or type(value['index']) is not int
+              or value['index'] != index or type(timed_out) is not bool):
+            raise ValueError('Check log does not bind the run and command')
+        if (value['source'] != test['source'] or value['cwd'] != worktree or type(log_exit) is not int
+                or not isinstance(value['output'], str) or not isinstance(argv, list) or not argv
+                or any(not isinstance(arg, str) or not arg for arg in argv)
+                or (checks is not None and argv != checks[index])
+                or (timed_out and log_exit != 124)):
+            raise ValueError('Invalid check log')
+
+    if not complete:
+        return None
+    # Older guards recorded internal failures as 125, with only any completed prefix.
+    if legacy and code == 125 and log_exit == 0:
+        return None
+    if not logs or log_exit != code or (code == 0 and count is not None and len(logs) != count):
+        raise ValueError('Incomplete or inconsistent check logs')
+    return code, timed_out
+
+
+def check_reasons(state, store, sid):
+    rerun = 'run approved checks on current source using guard check'
+    test = state.get('test')
+    if not test:
+        return [rerun + ': checks were not run']
+    complete = test.get('status') == 'complete'
+    reasons = []
+    if not complete:
+        detail = {'running': 'checks are still running', 'cancelled': 'check run was paused',
+                  'error': 'check execution did not complete'}.get(test.get('status'), 'incomplete check run')
+        reasons.append(rerun + ': ' + detail)
+
+    checks = current_checks(state) if test.get('plan') == state.get('plan', {}).get('hash') else None
+    if not sid or test.get('source') != sid or checks is None:
+        reasons.append(rerun + ': check evidence is stale')
+    try:
+        outcome = check_log_outcome(test, store, state.get('worktree'), checks, complete=complete)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return reasons + ['test log integrity failure; ' + rerun]
+    if reasons:
+        return reasons
+    if outcome is None:
+        return [rerun + ': check execution did not complete']
+    code, timed_out = outcome
+    if not code:
+        return []
+    command = f'check {len(test["logs"])}'
+    if timed_out:
+        return [f'{command} timed out (exit code {code}); {rerun}']
+    if code == 124 and timed_out is None:
+        return [f'{command} failed (exit code 124, timeout unconfirmed in legacy log); {rerun}']
+    return [f'{command} failed (exit code {code}); {rerun}']
+
+
+def completion_reasons(state, store, sid):
+    reasons = pending(state)
+    check_problems = check_reasons(state, store, sid)
+    reasons.extend(check_problems)
+    plan = state.get('plan', {}).get('hash')
+    test = state.get('test', {})
+    reviews = state['reviews']
+    current = [r for r in reviews if r['kind'] == 'code' and r['subject'] == sid
+               and r.get('plan') == plan and r.get('run') == test.get('run')
+               and r.get('worktree') == state.get('worktree')]
+    if (check_problems or not current or current[-1]['verdict'] != 'PASS'
+            or current[-1].get('check_logs') != digest(test.get('logs'))):
+        reasons.append('obtain independent code review on current source')
+    opened = open_findings(reviews, 'code')
+    if opened:
+        reasons.append('repair, retest and independently close findings: ' + ','.join(sorted(opened)))
     return reasons
 
 
@@ -280,7 +426,7 @@ def planning_paths(paths, root):
     return all(any(p != a and a in p.parents for a in allowed) for p in paths)
 
 
-def receipt(state, event):
+def receipt(state, event, store):
     agent = event.get('agent_id')
     if agent not in state.get('agents', {}) or agent == state['session']: return
     dispatched = state['agents'][agent]
@@ -288,7 +434,7 @@ def receipt(state, event):
     text = event.get('last_assistant_message') or ''
     lines = text.strip().splitlines()
     if not lines or not lines[-1].startswith(REVIEW_PREFIX): return
-    value = json.loads(lines[-1][len(REVIEW_PREFIX):])
+    value = decode_json(lines[-1][len(REVIEW_PREFIX):])
     if not isinstance(value, dict) or set(value) != RECEIPT_KEYS: raise ValueError('Invalid reviewer receipt')
     if value['kind'] not in ('plan', 'code') or value['verdict'] not in ('PASS', 'BLOCKED'): raise ValueError('Invalid verdict')
     for k in ('findings', 'closed'):
@@ -306,10 +452,15 @@ def receipt(state, event):
         test = state.get('test', {})
         if dispatched['worktree'] != state.get('worktree'):
             raise ValueError('Worktree changed during review')
-        if (value['verdict'] == 'PASS' and
-                (test.get('source') != expected or test.get('exit_code') != 0
-                 or test.get('run') != dispatched['run'] or test.get('plan') != dispatched['plan'])):
-            raise ValueError('Code PASS requires current successful checks')
+        if value['verdict'] == 'PASS':
+            if test.get('run') != dispatched['run']:
+                raise ValueError('Code PASS requires the check run visible at dispatch')
+            reasons = check_reasons(state, store, expected)
+            if reasons:
+                raise ValueError('Code PASS requires current successful checks: ' + '; '.join(reasons))
+            if dispatched.get('check_logs') != digest(test['logs']):
+                raise ValueError('Code PASS requires the same successful check evidence at review request')
+            value['check_logs'] = dispatched['check_logs']
     value.update(agent=agent, plan=dispatched['plan'], run=dispatched.get('run'),
                  worktree=dispatched.get('worktree'))
     if any(r['request'] == value['request'] for r in state.get('reviews', [])): return
@@ -323,7 +474,7 @@ def receipt(state, event):
 
 def response_object(response):
     if isinstance(response, str):
-        try: response = json.loads(response)
+        try: response = decode_json(response)
         except ValueError: return {}
     return response if isinstance(response, dict) else {}
 
@@ -342,7 +493,7 @@ def child_task_path(state, event, directory):
             limit = 65536
             header = stream.readline(limit + 1)
         if len(header) > limit: return None
-        item = json.loads(header)
+        item = decode_json(header)
         meta = item['payload']
         spawn = meta['source']['subagent']['thread_spawn']
         path = meta['agent_path']
@@ -355,7 +506,7 @@ def child_task_path(state, event, directory):
     return None
 
 
-def correlate_review(state, agent):
+def correlate_review(state, agent, store):
     launches = state.setdefault('launches', {})
     started = state.setdefault('review_starts', {})
     completed = state.setdefault('review_stops', {})
@@ -369,10 +520,10 @@ def correlate_review(state, agent):
     state.pop('review_identity_unavailable', None)
     state['agents'][agent] = dict(launch['request'], child_turn=started.pop(agent)['turn'])
     if agent in completed:
-        receipt(state, completed.pop(agent))
+        receipt(state, completed.pop(agent), store)
 
 
-def observe_launch(state, event):
+def observe_launch(state, event, store):
     tool = event.get('tool_use_id')
     launches = state.setdefault('launches', {})
     launch = launches.get(tool)
@@ -385,12 +536,12 @@ def observe_launch(state, event):
     task = payload.get('task_name')
     if isinstance(agent, str) and agent:
         launch['agent'] = agent
-        correlate_review(state, agent)
+        correlate_review(state, agent, store)
     elif task == '/root/' + launch['request']['task_name']:
         launch['task'] = task
         state['review_identity_unavailable'] = True
         matches = [agent for agent, start in state.get('review_starts', {}).items() if start.get('task') == task]
-        if len(matches) == 1: correlate_review(state, matches[0])
+        if len(matches) == 1: correlate_review(state, matches[0], store)
     else:
         launches.pop(tool)
         state['review_identity_unavailable'] = True
@@ -428,6 +579,46 @@ def observe_tool(state, event, directory):
     except OSError: pass
 
 
+def pause(state):
+    state.update(paused=True, phase='paused')
+    test = state.get('test', {})
+    if test.get('status') == 'running':
+        test.update(status='cancelled', exit_code=125)
+
+
+def reset_recovery(state):
+    state.update(attempts=0, recovery_attempted=[])
+    state.pop('recovery_pending', None)
+
+
+def stop(state, store):
+    sid = current_source(state)
+    reasons = completion_reasons(state, store, sid)
+    if not reasons:
+        state['phase'] = 'verified'
+        reset_recovery(state)
+        return {'systemMessage': '[MyCodexConfig guard] VERIFIED: current plan, checks and independent review evidence.'}
+
+    state['phase'] = 'blocked'
+    details = '; '.join(reasons)
+    blocked = {'systemMessage': '[MyCodexConfig guard] BLOCKED: ' + details}
+    plan = state.get('plan', {}).get('hash')
+    if (not plan_current(state) or state.get('approved') != plan or state.get('mcp') == 'missing'
+            or state.get('review_identity_unavailable') or state.get('test', {}).get('status') == 'running'):
+        return blocked
+
+    # Evidence and diagnostics survive redelivery. Request and run IDs alone show no progress.
+    key = digest([plan, state.get('worktree'), sid, reasons])
+    # A previous version recorded attempts without the evidence that triggered them.
+    attempted = state.setdefault('recovery_attempted', [key] if state['attempts'] else [])
+    if key in attempted or state['attempts'] >= 2:
+        return blocked
+    attempted.append(key)
+    state['attempts'] += 1
+    return {'decision': 'block', 'reason': '[MyCodexConfig recovery] Missing: ' + details
+            + '. Complete available steps; do not invent evidence.'}
+
+
 def hook(event, directory):
     name = event.get('hook_event_name')
     session = event.get('session_id')
@@ -445,24 +636,25 @@ def hook(event, directory):
         valid_root(state, event['cwd'])
         if name == 'SessionStart': return context(name, base_context(state, directory))
         if name == 'Interrupt':
-            state['paused'] = True; state['phase'] = 'paused'
+            pause(state)
             return {'systemMessage': 'MyCodexConfig: paused; no automatic continuation.'}
         if name == 'UserPromptSubmit':
             prompt = event.get('prompt', '')
             if PAUSE.search(prompt.strip()):
-                state['paused'] = True; state['phase'] = 'paused'; return {}
-            # Only the exact pending hook continuation is consumed once. It is never approval.
-            internal = state.pop('recovery_pending', None)
-            if internal and digest(prompt) == internal:
-                return context(name, base_context(state, directory))
+                pause(state)
+                return {}
+            # A recovery prompt, including a redelivery, never changes workflow authority or budget.
             if prompt.startswith('[MyCodexConfig recovery]'): return context(name, base_context(state, directory))
             state['turn_readonly'] = bool(READONLY.search(prompt))
+            resume = RESUME.fullmatch(prompt.strip().lower())
             if state.get('paused'):
-                if not RESUME.fullmatch(prompt.strip().lower()): return {}
+                if not resume: return {}
                 state['paused'] = False
                 state['phase'] = 'planning'
-            state['attempts'] = 0
+            if resume:
+                reset_recovery(state)
             if DEV.search(prompt) and not state['turn_readonly'] and (state['phase'] == 'verified' or re.search(r'新需求|另一个任务|new task', prompt, re.I)):
+                reset_recovery(state)
                 for key in ('plan', 'approved', 'approval_basis', 'test', 'review_request', 'review_identity_unavailable'):
                     state.pop(key, None)
                 state.update(reviews=[], agents={}, launches={}, review_starts={}, review_stops={},
@@ -471,8 +663,10 @@ def hook(event, directory):
                 state.update(active=True, phase='planning')
             approval = APPROVE.fullmatch(prompt.strip().lower())
             if state['active'] and approval and plan_current(state) and approval[1] == state['plan']['hash']:
-                state['approval_basis'] = digest(prompt)
-                state['approved'] = approval[1]
+                if state.get('approved') != approval[1]:
+                    reset_recovery(state)
+                    state['approval_basis'] = digest(prompt)
+                    state['approved'] = approval[1]
             return context(name, base_context(state, directory)) if state['active'] else {}
         if not state['active'] or state.get('paused'): return {}
         if name == 'PreToolUse':
@@ -512,7 +706,7 @@ def hook(event, directory):
             return {}
         if name == 'PostToolUse':
             if event.get('tool_name') in SPAWN_TOOLS:
-                try: observe_launch(state, event)
+                try: observe_launch(state, event, store)
                 except (ValueError, OSError, subprocess.SubprocessError) as exc:
                     return {'systemMessage': 'MyCodexConfig: reviewer receipt rejected: ' + str(exc)}
             observe_tool(state, event, directory)
@@ -524,7 +718,7 @@ def hook(event, directory):
             if (state.get('launches') and isinstance(agent, str) and agent and agent != session
                     and isinstance(turn, str) and turn and len(starts) < 100):
                 starts.setdefault(agent, {'turn': turn, 'task': child_task_path(state, event, directory)})
-                try: correlate_review(state, agent)
+                try: correlate_review(state, agent, store)
                 except (ValueError, OSError, subprocess.SubprocessError) as exc:
                     return {'systemMessage': 'MyCodexConfig: reviewer receipt rejected: ' + str(exc)}
             return context(name, base_context(state, directory))
@@ -532,7 +726,7 @@ def hook(event, directory):
             try:
                 agent = event.get('agent_id')
                 if agent in state['agents']:
-                    receipt(state, event)
+                    receipt(state, event, store)
                 elif (agent in state.get('review_starts', {})
                       and event.get('turn_id') == state['review_starts'][agent]['turn']
                       and len(state.setdefault('review_stops', {})) < 100):
@@ -544,7 +738,7 @@ def hook(event, directory):
                         start = state['review_starts'][agent]
                         if not start['task']:
                             start['task'] = child_task_path(state, event, directory)
-                        correlate_review(state, agent)
+                        correlate_review(state, agent, store)
                     elif not line.startswith(REVIEW_PREFIX):
                         state['review_starts'].pop(agent, None)
             except (ValueError, OSError, subprocess.SubprocessError) as exc:
@@ -552,21 +746,7 @@ def hook(event, directory):
             return {}
         if name == 'Stop':
             if state.get('turn_readonly'): return {}
-            reasons = pending(state, final=True)
-            if not reasons:
-                state['phase'] = 'verified'
-                return {'systemMessage': '[MyCodexConfig guard] VERIFIED: current plan, checks and independent review evidence.'}
-            state['phase'] = 'blocked'
-            message = '[MyCodexConfig recovery] Missing: ' + '; '.join(reasons)
-            # Waiting for a real human decision or missing MCP cannot be solved by blind retry.
-            human = (state.get('approved') != state.get('plan', {}).get('hash') or not state.get('approved')
-                     or state.get('mcp') == 'missing' or state.get('review_identity_unavailable'))
-            if human or state['attempts'] >= 2:
-                return {'systemMessage': message + '; BLOCKED. Do not claim acceptance.'}
-            state['attempts'] += 1
-            message += '. Complete available steps; do not invent evidence.'
-            state['recovery_pending'] = digest(message)
-            return {'decision': 'block', 'reason': message}
+            return stop(state, store)
     return {}
 
 
@@ -582,9 +762,10 @@ def cli(args):
             file = safe(Path(root) / args.file); checks_file = safe(Path(root) / args.checks)
             for path in (file, checks_file):
                 if Path(root) not in path.resolve().parents: raise ValueError('Plan outside repository')
-            text = file.read_text(); checks = load(checks_file)
+            text = plan_text(file); checks = load(checks_file)
             if not text.strip() or len(text) > 100000: raise ValueError('Empty/oversized plan')
-            if not isinstance(checks, list) or not 1 <= len(checks) <= 12: raise ValueError('Declare 1..12 approved check argv arrays')
+            if not isinstance(checks, list) or not 1 <= len(checks) <= MAX_CHECKS:
+                raise ValueError(f'Declare 1..{MAX_CHECKS} approved check argv arrays')
             for argv in checks:
                 if not isinstance(argv, list) or not argv or any(not isinstance(x, str) or not x or len(x) > 4000 for x in argv):
                     raise ValueError('Invalid check argv')
@@ -607,74 +788,93 @@ def cli(args):
             state['review_request'] = {'request': nonce, 'task_name': 'mycodex_review_' + nonce, 'kind': args.kind,
                 'plan': state['plan']['hash'], 'source': sid, 'worktree': state.get('worktree'),
                 'run': state.get('test', {}).get('run'), 'openers': finding_openers(state['reviews'], args.kind)}
+            if args.kind == 'code' and not check_reasons(state, store, sid):
+                state['review_request']['check_logs'] = digest(state['test']['logs'])
         elif args.action == 'mcp-missing': state['mcp'] = 'missing'
-        return status(state)
+        return status(state, store)
 
 
-def status(state):
+def status(state, store):
+    sid = current_source(state)
     return {'phase': state['phase'], 'plan_hash': state.get('plan', {}).get('hash'),
-            'source': source_id(state) if state.get('worktree') else None,
-            'missing': pending(state, final=True), 'test': state.get('test'),
+            'source': sid, 'missing': completion_reasons(state, store, sid), 'test': state.get('test'),
             'review_request': state.get('review_request'), 'native_mcp': state.get('mcp') == 'native',
             'attempts': state['attempts']}
 
 
-def run_checks(store):
-    with store.locked() as state:
-        if not state['active'] or state.get('paused'):
-            raise ValueError('No active, unpaused development task from a user prompt')
-        reasons = pending(state)
-        if state.get('mcp') == 'missing': reasons = [r for r in reasons if not r.startswith('quality MCP')]
-        if reasons: raise ValueError('; '.join(reasons))
-        plan = state['plan']
-        worktree = state['worktree']
-        sid = source_id(state)
-        run = secrets.token_hex(16)
-        state['test'] = {'status': 'running', 'run': run, 'source': sid, 'plan': plan['hash'],
-                         'exit_code': None, 'logs': []}
-        state['phase'] = 'checking'
+def running_check(state, run):
+    test = state.get('test', {})
+    if state.get('paused') or test.get('run') != run or test.get('status') != 'running':
+        raise ValueError('Check run paused or superseded')
+    return test
 
+
+def run_checks(store):
+    run = None
     logs = []
     exit_code = 0
     try:
+        with store.locked() as state:
+            if not state['active'] or state.get('paused'):
+                raise ValueError('No active, unpaused development task from a user prompt')
+            reasons = pending(state)
+            if state.get('mcp') == 'missing':
+                reasons = [r for r in reasons if not r.startswith('quality MCP')]
+            if reasons:
+                raise ValueError('; '.join(reasons))
+            plan = state['plan']
+            worktree = state['worktree']
+            sid = source_id(state)
+            run = secrets.token_hex(16)
+            state['test'] = {'status': 'running', 'run': run, 'source': sid, 'plan': plan['hash'],
+                             'exit_code': None, 'logs': [], 'log_version': CHECK_LOG_VERSION}
+            state['phase'] = 'checking'
+
         checks = load(plan['checks_file'])
         if plan_digest(plan, checks) != plan['hash']:
             raise ValueError('Plan/check manifest changed before execution')
         for index, argv in enumerate(checks):
             with store.locked() as state:
-                if state.get('paused') or state.get('test', {}).get('run') != run:
-                    raise ValueError('Check run paused or superseded')
+                running_check(state, run)
+            timed_out = False
             try:
                 result = subprocess.run(argv, cwd=worktree, stdout=subprocess.PIPE,
                                         stderr=subprocess.STDOUT, timeout=120)
                 code, output = result.returncode, result.stdout
             except subprocess.TimeoutExpired as exc:
+                timed_out = True
                 code, output = 124, exc.stdout or b''
-            log = safe(store.directory / 'logs' / (store.key + '-' + run + '-' + str(index) + '.json'))
-            atomic(log, {'argv': argv, 'cwd': worktree, 'source': sid, 'exit_code': code,
-                         'output': output.decode('utf-8', errors='replace')})
-            logs.append({'file': str(log), 'hash': hashlib.sha256(log.read_bytes()).hexdigest()})
+            log = store.check_log(run, index)
+            raw = atomic(log, {'argv': argv, 'cwd': worktree, 'source': sid, 'exit_code': code,
+                               'run': run, 'index': index, 'timed_out': timed_out,
+                               'output': output.decode('utf-8', errors='replace')})
+            logs.append({'file': str(log), 'hash': hashlib.sha256(raw).hexdigest()})
             if code:
                 exit_code = code
                 break
-    except (OSError, ValueError, subprocess.SubprocessError):
-        exit_code = 125
-        raise
-    finally:
-        with store.locked() as state:
-            test = state.get('test', {})
-            if test.get('run') == run:
-                test.update(status='complete', exit_code=exit_code or 125, logs=logs)
 
-    with store.locked() as state:
-        test = state.get('test', {})
-        if test.get('run') != run or state.get('paused') or state.get('worktree') != worktree:
-            raise ValueError('Check run paused or superseded')
-        if not plan_current(state) or state['plan']['hash'] != plan['hash'] or source_id(state) != sid:
-            raise ValueError('Plan or source changed during checks')
-        test['exit_code'] = exit_code
-        state['phase'] = 'review' if exit_code == 0 else 'repair'
-        return status(state)
+        with store.locked() as state:
+            test = running_check(state, run)
+            if state.get('worktree') != worktree:
+                raise ValueError('Check run paused or superseded')
+            if not plan_current(state) or state['plan']['hash'] != plan['hash'] or source_id(state) != sid:
+                raise ValueError('Plan or source changed during checks')
+            test.update(status='complete', exit_code=exit_code, logs=logs,
+                        command_count=len(checks))
+            state['phase'] = 'review' if exit_code == 0 else 'repair'
+            return status(state, store)
+    except BaseException:
+        if run is None:
+            raise
+        # Cleanup must outlast a concurrent snapshot or status reading this run.
+        with store.locked(wait_for_release=True) as state:
+            test = state.get('test', {}) if state is not None else {}
+            if test.get('run') == run and test.get('status') in ('running', 'cancelled'):
+                test['logs'] = logs
+                if test.get('status') == 'running':
+                    test.update(status='error', exit_code=125)
+                    state['phase'] = 'repair'
+        raise
 
 
 def main():
@@ -688,7 +888,7 @@ def main():
         if args.action == 'hook':
             raw = sys.stdin.buffer.read(MAX_BYTES + 1)
             if len(raw) > MAX_BYTES: raise ValueError('Hook input too large')
-            event = json.loads(raw); result = hook(event, args.state_dir)
+            event = decode_json(raw); result = hook(event, args.state_dir)
         else: result = cli(args)
         print(json.dumps(result, ensure_ascii=False)); return 0
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:

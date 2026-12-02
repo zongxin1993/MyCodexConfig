@@ -1,15 +1,20 @@
 """Protocol fixtures are not native Codex event/approval proof."""
 import argparse
+import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from workflow import guard as g
+
+OVERNESTED_JSON = b'[' * 10_000 + b']' * 10_000
 
 
 class GuardTests(unittest.TestCase):
@@ -62,6 +67,36 @@ class GuardTests(unittest.TestCase):
                                                             'tools_read_only': False, 'registration_only_writes': True}})
         else: self.action('mcp-missing')
         self.review('plan')
+
+    def set_checks(self, *commands):
+        (self.wt / '.quality/checks.json').write_text(json.dumps(commands))
+        self.action('plan')
+        self.event('UserPromptSubmit', prompt='approve plan ' + self.state()['plan']['hash'])
+        self.review('plan')
+
+    def blocked_stop(self, **event):
+        result = self.event('Stop', **event)
+        self.assertEqual(self.state()['phase'], 'blocked')
+        self.assertNotIn('VERIFIED', result.get('systemMessage', ''))
+        return result.get('reason') or result['systemMessage']
+
+    def stop_without_recovery(self, **event):
+        result = self.event('Stop', **event)
+        self.assertNotIn('decision', result)
+        self.assertIn('BLOCKED', result['systemMessage'])
+        self.assertNotIn('[MyCodexConfig recovery]', result['systemMessage'])
+        return result['systemMessage']
+
+    def stop_via_cli(self):
+        event = {'hook_event_name': 'Stop', 'session_id': self.session,
+                 'cwd': str(self.root), 'turn_id': 'cli-stop-turn'}
+        try:
+            result = subprocess.run([sys.executable, '-m', 'workflow.guard', 'hook',
+                                     '--state-dir', str(self.states)], input=json.dumps(event),
+                                    capture_output=True, text=True, check=True, timeout=5)
+        except subprocess.TimeoutExpired:
+            self.fail('Stop waited for I/O from a nonregular artifact')
+        return json.loads(result.stdout)
 
     def review(self, kind, verdict='PASS', findings=None, closed=None, agent=None, ordering='start-first',
                native_task_path=False):
@@ -156,9 +191,8 @@ class GuardTests(unittest.TestCase):
         self.prepare(mcp=False)
         self.assertEqual(self.patch(), {})
         self.action('check'); self.review('code')
-        r = self.event('Stop')
-        self.assertNotIn('decision', r)
-        self.assertIn('BLOCKED', r['systemMessage'])
+        for _ in range(2):
+            self.assertIn('quality MCP', self.stop_without_recovery())
         self.assertFalse(self.state().get('mcp') == 'native')
 
     def test_failed_native_call_does_not_mark_ready(self):
@@ -172,13 +206,47 @@ class GuardTests(unittest.TestCase):
                                                         'tools_read_only': False, 'registration_only_writes': True}})
         self.assertNotEqual(self.state().get('mcp'), 'native')
 
-    def test_no_review_blocks_stop_and_recovery_bounded(self):
-        self.prepare(); self.action('check')
-        for number in (1, 2):
-            r = self.event('Stop'); self.assertEqual(r['decision'], 'block')
-            self.event('UserPromptSubmit', prompt=r['reason'])
-            self.assertEqual(self.state()['attempts'], number)
-        self.assertIn('BLOCKED', self.event('Stop')['systemMessage'])
+    def test_redelivered_stop_and_recovery_prompt_do_not_repeat_attempt(self):
+        self.prepare()
+        first = self.event('Stop')
+        self.assertEqual(first['decision'], 'block')
+        self.stop_without_recovery()
+        self.event('UserPromptSubmit', prompt=first['reason'])
+        self.event('UserPromptSubmit', prompt=first['reason'])
+        self.stop_without_recovery(turn_id='recovery-turn', stop_hook_active=True)
+        self.event('UserPromptSubmit', prompt='Please show the current status of this task.')
+        self.event('UserPromptSubmit', prompt='approve plan ' + self.state()['plan']['hash'])
+        self.stop_without_recovery(turn_id='later-turn')
+        self.assertEqual(self.state()['attempts'], 1)
+
+    def test_new_check_evidence_and_explicit_resume_allow_bounded_recovery(self):
+        self.prepare()
+        self.assertEqual(self.event('Stop')['decision'], 'block')
+        self.action('check')
+        next_stop = self.event('Stop', turn_id='next-turn')
+        self.assertEqual(next_stop['decision'], 'block')
+        self.assertIn('independent code review', next_stop['reason'])
+        self.stop_without_recovery()
+        self.assertEqual(self.state()['attempts'], 2)
+        self.event('UserPromptSubmit', prompt='resume task')
+        self.assertEqual(self.event('Stop')['decision'], 'block')
+        g.cli(argparse.Namespace(action='review-request', session=self.session,
+                                  state_dir=self.states, kind='code'))
+        self.action('check')
+        self.stop_without_recovery()
+        self.review('code')
+        self.assertIn('VERIFIED', self.event('Stop')['systemMessage'])
+
+    def test_waiting_for_approval_or_changed_plan_never_starts_recovery(self):
+        self.assertIn('direct user approval', self.stop_without_recovery())
+        self.event('UserPromptSubmit', prompt='resume task')
+        self.assertIn('direct user approval', self.stop_without_recovery())
+        self.assertNotIn('approved', self.state())
+        self.prepare()
+        with (self.wt / '.quality/plan.md').open('a') as plan:
+            plan.write('\nPlan changed.\n')
+        self.assertIn('manifest changed', self.stop_without_recovery())
+        self.assertEqual(self.state()['attempts'], 0)
 
     def test_self_or_undispatched_review_not_accepted(self):
         self.prepare(); self.action('check')
@@ -187,6 +255,37 @@ class GuardTests(unittest.TestCase):
         for who in (self.session, 'unknown'):
             self.event('SubagentStop', agent_id=who, last_assistant_message=g.REVIEW_PREFIX + json.dumps(value))
         self.assertEqual(len(self.state()['reviews']), n)
+
+    def test_code_review_requested_during_check_cannot_supply_pass_after_completion(self):
+        self.prepare()
+        run = subprocess.run
+        request = None
+        child = {'agent_id': 'early-reviewer', 'turn_id': 'early-review-turn'}
+
+        def dispatch_before_checks_complete(argv, **kwargs):
+            nonlocal request
+            if argv[0] == sys.executable:
+                self.assertEqual(self.state()['test']['status'], 'running')
+                g.cli(argparse.Namespace(action='review-request', session=self.session,
+                                          state_dir=self.states, kind='code'))
+                request = self.state()['review_request']
+                call = {'tool_name': 'spawn_agent', 'tool_use_id': request['request'],
+                        'tool_input': {'task_name': request['task_name'], 'fork_turns': 'none'}}
+                self.event('PreToolUse', **call)
+                self.event('SubagentStart', **child)
+                self.event('PostToolUse', tool_response={'agent_id': child['agent_id']}, **call)
+            return run(argv, **kwargs)
+
+        with patch.object(g.subprocess, 'run', side_effect=dispatch_before_checks_complete):
+            self.action('check')
+        self.assertEqual(self.state()['test']['run'], request['run'])
+        value = {'request': request['request'], 'kind': 'code', 'subject': request['source'],
+                 'verdict': 'PASS', 'findings': [], 'closed': []}
+        result = self.event('SubagentStop', last_assistant_message=g.REVIEW_PREFIX + json.dumps(value), **child)
+        self.assertIn('check evidence at review request', result.get('systemMessage', ''))
+        self.assertIn('independent code review', self.blocked_stop())
+        self.review('code')
+        self.assertIn('VERIFIED', self.event('Stop')['systemMessage'])
 
     def test_native_review_event_orders(self):
         self.prepare()
@@ -228,20 +327,21 @@ class GuardTests(unittest.TestCase):
         self.assertNotIn(child['agent_id'], self.state()['agents'])
         self.assertEqual(g.open_findings(self.state()['reviews'], 'plan'), set())
         self.assertIn('lacks the actual agent ID', ';'.join(g.pending(self.state())))
+        self.assertIn('lacks the actual agent ID', self.stop_without_recovery())
         self.review('plan', 'BLOCKED', ['FOREIGN-TRANSCRIPT'], native_task_path='untrusted')
         self.assertEqual(g.open_findings(self.state()['reviews'], 'plan'), set())
 
     def test_repair_retest_rereview_closes_historical_finding(self):
         self.prepare(); self.action('check'); self.review('code', 'BLOCKED', ['F-1'])
-        self.assertIn('F-1', ';'.join(g.pending(self.state(), True)))
+        self.assertIn('F-1', ';'.join(self.action('status')['missing']))
         (self.wt / 'code.py').write_text('VALUE = 2\n')
-        self.assertIn('run approved checks', ';'.join(g.pending(self.state(), True)))
+        self.assertIn('run approved checks', ';'.join(self.action('status')['missing']))
         self.action('check'); self.review('code', closed=['F-1'], agent='rereviewer')
         self.assertIn('VERIFIED', self.event('Stop')['systemMessage'])
 
     def test_new_pass_does_not_silently_erase_open_findings(self):
         self.prepare(); self.action('check'); self.review('code', 'BLOCKED', ['F-1']); self.review('code', agent='other')
-        self.assertIn('F-1', ';'.join(g.pending(self.state(), True)))
+        self.assertIn('F-1', ';'.join(self.action('status')['missing']))
 
     def test_reopened_finding_survives_retest_and_worktree_rebind(self):
         self.prepare(); self.action('check'); self.review('code', 'BLOCKED', ['F-1'])
@@ -249,18 +349,18 @@ class GuardTests(unittest.TestCase):
         self.review('code', 'BLOCKED', ['F-1'])
         self.action('check')
         self.review('code')
-        self.assertIn('F-1', ';'.join(g.pending(self.state(), True)))
+        self.assertIn('F-1', ';'.join(self.action('status')['missing']))
         other = self.base / 'other'
         self.git(self.root, 'worktree', 'add', '--detach', str(other), 'HEAD')
         g.cli(argparse.Namespace(action='bind', session=self.session, state_dir=self.states, root=other))
-        self.assertIn('F-1', ';'.join(g.pending(self.state(), True)))
+        self.assertIn('F-1', ';'.join(self.action('status')['missing']))
 
     def test_changed_source_or_plan_invalidates_old_evidence(self):
         self.prepare(); self.action('check'); self.review('code')
         (self.wt / 'code.py').write_text('VALUE = 3\n')
-        self.assertIn('current source', ';'.join(g.pending(self.state(), True)))
+        self.assertIn('current source', ';'.join(self.action('status')['missing']))
         (self.wt / '.quality/checks.json').write_text('[]')
-        self.assertIn('manifest changed', ';'.join(g.pending(self.state(), True)))
+        self.assertIn('manifest changed', ';'.join(self.action('status')['missing']))
 
     def test_test_failure_and_tampered_log_block_acceptance(self):
         self.prepare()
@@ -271,7 +371,199 @@ class GuardTests(unittest.TestCase):
         (self.wt / 'tests/test_value.py').write_text('import unittest\nclass Test(unittest.TestCase):\n def test_x(self): pass\n')
         self.action('check'); self.review('code')
         Path(self.state()['test']['logs'][0]['file']).write_text('{}')
-        self.assertIn('integrity', ';'.join(g.pending(self.state(), True)))
+        self.assertIn('integrity', ';'.join(self.action('status')['missing']))
+
+    def test_stop_identifies_absent_running_and_stale_evidence(self):
+        self.prepare()
+        self.assertIn('not run', self.blocked_stop())
+        self.action('check')
+        self.review('code')
+        with g.Store(self.states, self.session).locked() as state:
+            state['test']['status'] = 'running'
+        self.assertIn('still running', self.blocked_stop())
+        with g.Store(self.states, self.session).locked() as state:
+            state['test']['status'] = 'complete'
+        (self.wt / 'code.py').write_text('VALUE = 4\n')
+        message = self.blocked_stop()
+        self.assertIn('stale', message)
+        self.assertNotIn('integrity', message)
+
+    def test_real_timeout_reports_exit_124_and_preserves_output(self):
+        self.prepare()
+        command = [sys.executable, '-c', 'import time; print("check started", flush=True); time.sleep(30)']
+        self.set_checks(command)
+        run = subprocess.run
+
+        def shorten_timeout(argv, **kwargs):
+            if argv == command:
+                kwargs['timeout'] = 1
+            return run(argv, **kwargs)
+
+        with patch.object(g.subprocess, 'run', side_effect=shorten_timeout):
+            self.action('check')
+        test = self.state()['test']
+        self.assertEqual(test['exit_code'], 124)
+        log = json.loads(Path(test['logs'][0]['file']).read_bytes())
+        self.assertEqual(log['source'], test['source'])
+        self.assertIn('check started', log['output'])
+        message = self.blocked_stop()
+        self.assertIn('timed out', message)
+        self.assertIn('124', message)
+        self.assertNotIn('integrity', message)
+        self.assertIn('timed out', self.review('code').get('systemMessage', ''))
+        self.assertIn('timed out', self.stop_without_recovery())
+
+    def test_nonzero_exit_and_legacy_124_have_accurate_status(self):
+        self.prepare()
+        for code in (7, 124):
+            with self.subTest(code=code):
+                self.set_checks([sys.executable, '-c', f'raise SystemExit({code})'])
+                self.action('check')
+                message = self.blocked_stop()
+                self.assertIn(f'failed (exit code {code})', message)
+                self.assertNotIn('timed out', message)
+                self.assertNotIn('integrity', message)
+        with g.Store(self.states, self.session).locked() as state:
+            test = state['test']
+            test.pop('log_version', None)
+            test.pop('command_count', None)
+            descriptor = test['logs'][0]
+            path = Path(descriptor['file'])
+            old_log = json.loads(path.read_bytes())
+            for field in ('run', 'index', 'timed_out'):
+                old_log.pop(field, None)
+            path.write_text(json.dumps(old_log))
+            descriptor['hash'] = hashlib.sha256(path.read_bytes()).hexdigest()
+        message = self.blocked_stop()
+        self.assertIn('exit code 124', message)
+        self.assertIn('timeout unconfirmed', message)
+        self.assertNotIn('integrity', message)
+
+    def test_same_failure_after_retry_does_not_rearm_automatic_recovery(self):
+        self.prepare()
+        self.set_checks([sys.executable, '-c', 'raise SystemExit(7)'])
+        self.action('check')
+        first_run = self.state()['test']['run']
+        self.assertEqual(self.event('Stop')['decision'], 'block')
+        self.action('check')
+        self.assertNotEqual(self.state()['test']['run'], first_run)
+        self.assertIn('failed (exit code 7)', self.stop_without_recovery())
+        self.assertEqual(self.state()['attempts'], 1)
+
+    def test_incomplete_damaged_and_cross_run_logs_block_review_and_stop(self):
+        self.prepare()
+        self.set_checks([sys.executable, '-c', 'print("first")'],
+                        [sys.executable, '-c', 'print("second")'])
+        self.action('check')
+        prior = self.state()['test']['logs'][0]
+        prior_bytes = Path(prior['file']).read_bytes()
+        for fault in ('missing file', 'modified bytes', 'missing entry', 'prior descriptor',
+                      'prior contents at expected path', 'missing format fields', 'recursive JSON'):
+            with self.subTest(fault=fault):
+                self.action('check')
+                self.review('code')
+                self.assertIn('VERIFIED', self.event('Stop')['systemMessage'])
+                with g.Store(self.states, self.session).locked() as state:
+                    logs = state['test']['logs']
+                    path = Path(logs[0]['file'])
+                    if fault == 'missing file':
+                        path.unlink()
+                    elif fault == 'modified bytes':
+                        path.write_text('{}')
+                    elif fault == 'missing entry':
+                        logs.pop()
+                    elif fault == 'prior descriptor':
+                        logs[0] = prior
+                    elif fault == 'prior contents at expected path':
+                        path.write_bytes(prior_bytes)
+                        logs[0]['hash'] = prior['hash']
+                    elif fault == 'missing format fields':
+                        payload = json.loads(path.read_bytes())
+                        payload.pop('run', None)
+                        raw = json.dumps(payload).encode()
+                        path.write_bytes(raw)
+                        logs[0]['hash'] = hashlib.sha256(raw).hexdigest()
+                    else:
+                        path.write_bytes(OVERNESTED_JSON)
+                        logs[0]['hash'] = hashlib.sha256(OVERNESTED_JSON).hexdigest()
+                self.assertIn('integrity', self.blocked_stop())
+                self.assertIn('integrity', self.review('code').get('systemMessage', ''))
+        self.action('check')
+        self.assertIn('independent code review', self.blocked_stop())
+        self.review('code')
+        self.assertIn('VERIFIED', self.event('Stop')['systemMessage'])
+
+    def test_missing_log_entry_is_detected_with_stale_manifest(self):
+        self.prepare()
+        self.set_checks([sys.executable, '-c', 'pass'], [sys.executable, '-c', 'pass'])
+        self.action('check')
+        (self.wt / '.quality/checks.json').write_text('[]')
+        with g.Store(self.states, self.session).locked() as state:
+            state['test']['logs'].pop()
+        message = self.stop_without_recovery()
+        self.assertIn('stale', message)
+        self.assertIn('integrity', message)
+
+    def test_nonregular_log_reports_integrity_without_waiting_for_io(self):
+        self.prepare()
+        self.action('check')
+        self.review('code')
+        path = Path(self.state()['test']['logs'][0]['file'])
+        path.unlink()
+        os.mkfifo(path)
+        response = self.stop_via_cli()
+        self.assertIn('integrity', response.get('reason', response.get('systemMessage', '')))
+
+    def test_nonregular_approval_artifact_fails_closed_without_waiting_for_io(self):
+        self.prepare()
+        self.action('check')
+        self.review('code')
+        self.assertIn('VERIFIED', self.event('Stop')['systemMessage'])
+        for name in ('plan.md', 'checks.json'):
+            with self.subTest(name=name):
+                path = self.wt / '.quality' / name
+                original = path.read_bytes()
+                path.unlink()
+                os.mkfifo(path)
+                try:
+                    response = self.stop_via_cli()
+                    self.assertNotIn('decision', response)
+                    message = response['systemMessage']
+                    self.assertIn('BLOCKED', message)
+                    self.assertIn('manifest changed', message)
+                finally:
+                    path.unlink()
+                    path.write_bytes(original)
+
+    def test_code_review_pass_requires_same_log_evidence_at_stop(self):
+        self.prepare()
+        self.action('check')
+        self.review('code')
+        with g.Store(self.states, self.session).locked() as state:
+            record = state['test']['logs'][0]
+            path = Path(record['file'])
+            payload = json.loads(path.read_bytes())
+            payload['output'] += '\nDifferent check output\n'
+            raw = json.dumps(payload).encode()
+            path.write_bytes(raw)
+            record['hash'] = hashlib.sha256(raw).hexdigest()
+        self.assertIn('independent code review', self.blocked_stop())
+
+    def test_check_spawn_error_reports_missing_registered_partial_log(self):
+        self.prepare()
+        missing_command = [str(self.wt / '.quality/absent-check-command')]
+        self.set_checks([sys.executable, '-c', 'print("first check")'], missing_command)
+        with self.assertRaises(FileNotFoundError):
+            self.action('check')
+        test = self.state()['test']
+        self.assertEqual(len(test['logs']), 1)
+        message = self.blocked_stop()
+        self.assertIn('did not complete', message)
+        self.assertNotIn('integrity', message)
+        Path(test['logs'][0]['file']).unlink()
+        message = self.blocked_stop()
+        self.assertIn('did not complete', message)
+        self.assertIn('integrity', message)
 
     def test_pause_survives_resume_no_automatic_recovery(self):
         self.prepare(); self.event('Interrupt'); self.event('SessionStart', source='resume')
@@ -298,7 +590,10 @@ class GuardTests(unittest.TestCase):
         with patch.object(g.subprocess, 'run', side_effect=failed_run):
             with self.assertRaisesRegex(OSError, 'spawn failure'): self.action('check')
         self.assertNotEqual(self.state()['test']['exit_code'], 0)
-        self.assertIn('run approved checks', ';'.join(g.pending(self.state(), True)))
+        message = ';'.join(self.action('status')['missing'])
+        self.assertIn('run approved checks', message)
+        self.assertIn('check execution did not complete', message)
+        self.assertNotIn('integrity', message)
 
     def test_check_releases_lock_and_interrupt_cannot_publish_pass(self):
         self.prepare(); self.action('check'); self.review('code')
@@ -314,6 +609,149 @@ class GuardTests(unittest.TestCase):
         self.assertTrue(self.state()['paused'])
         self.assertNotEqual(self.state()['test']['exit_code'], 0)
 
+    def test_foreground_check_interrupt_clears_running_state_without_hook(self):
+        self.prepare()
+        run = subprocess.run
+
+        def interrupt_check(argv, **kwargs):
+            if argv[0] == sys.executable:
+                raise KeyboardInterrupt
+            return run(argv, **kwargs)
+
+        with patch.object(g.subprocess, 'run', side_effect=interrupt_check):
+            with self.assertRaises(KeyboardInterrupt):
+                self.action('check')
+        self.assertFalse(self.state().get('paused', False))
+        self.assertEqual(self.state()['test']['status'], 'error')
+        self.assertIn('did not complete', self.blocked_stop())
+        self.action('check')
+        self.review('code')
+        self.assertIn('VERIFIED', self.event('Stop')['systemMessage'])
+
+    def test_interrupt_after_publishing_running_state_cleans_up_batch(self):
+        self.prepare()
+        store = g.Store(self.states, self.session)
+        atomic = g.atomic
+        interrupted = False
+
+        def persist_then_interrupt(path, value):
+            nonlocal interrupted
+            result = atomic(path, value)
+            if not interrupted and path == store.path and value.get('test', {}).get('status') == 'running':
+                interrupted = True
+                self.assertEqual(self.state()['test']['status'], 'running')
+                raise KeyboardInterrupt
+            return result
+
+        with patch.object(g, 'atomic', side_effect=persist_then_interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.action('check')
+        stopped = self.state()['test']
+        self.assertEqual(stopped['status'], 'error')
+        self.assertIn('did not complete', self.blocked_stop())
+        self.action('check')
+        self.assertNotEqual(self.state()['test']['run'], stopped['run'])
+        self.review('code')
+        self.assertIn('VERIFIED', self.event('Stop')['systemMessage'])
+
+    def test_interrupt_during_state_temp_creation_cleans_up_published_batch(self):
+        self.prepare()
+        store = g.Store(self.states, self.session)
+        open_file = os.open
+        interrupted = False
+        temp_prefix = '.' + store.path.name + '.'
+
+        def create_then_interrupt(path, flags, *args, **kwargs):
+            nonlocal interrupted
+            fd = open_file(path, flags, *args, **kwargs)
+            if (not interrupted and Path(path).name.startswith(temp_prefix)
+                    and self.state().get('test', {}).get('status') == 'running'):
+                interrupted = True
+                os.close(fd)
+                raise KeyboardInterrupt
+            return fd
+
+        with patch.object(g.os, 'open', side_effect=create_then_interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.action('check')
+        self.assertTrue(interrupted)
+        self.assertEqual(self.state()['test']['status'], 'error')
+        self.assertFalse(list(self.states.glob(temp_prefix + '*')))
+
+    def test_interrupt_cleanup_waits_for_concurrent_state_reader(self):
+        self.prepare()
+        store = g.Store(self.states, self.session)
+        held = threading.Event()
+        release = threading.Event()
+
+        def hold_state_lock():
+            with store.locked():
+                held.set()
+                release.wait(10)
+
+        holder = threading.Thread(target=hold_state_lock)
+        release_timer = threading.Timer(3.5, release.set)
+        run = subprocess.run
+
+        def interrupt_while_locked(argv, **kwargs):
+            if argv[0] == sys.executable:
+                holder.start()
+                self.assertTrue(held.wait(5))
+                release_timer.start()
+                raise KeyboardInterrupt
+            return run(argv, **kwargs)
+
+        try:
+            with patch.object(g.subprocess, 'run', side_effect=interrupt_while_locked):
+                with self.assertRaises(KeyboardInterrupt):
+                    self.action('check')
+        finally:
+            release.set()
+            release_timer.cancel()
+            if holder.ident is not None:
+                holder.join(10)
+            if release_timer.ident is not None:
+                release_timer.join(10)
+        self.assertEqual(self.state()['test']['status'], 'error')
+        self.assertIn('did not complete', self.blocked_stop())
+
+    def test_pause_then_resume_before_child_exits_invalidates_running_batch(self):
+        self.prepare()
+        script = ('from pathlib import Path; import sys, time\n'
+                  'print("ready", flush=True)\n'
+                  'for _ in range(500):\n'
+                  ' if Path(".quality/release-child").exists(): sys.exit(0)\n'
+                  ' time.sleep(0.01)\n'
+                  'sys.exit(1)\n')
+        command = [sys.executable, '-c', script]
+        self.set_checks(command)
+        run = subprocess.run
+
+        def pause_while_running(argv, **kwargs):
+            if argv != command:
+                return run(argv, **kwargs)
+            with subprocess.Popen(argv, cwd=kwargs['cwd'], stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT) as child:
+                try:
+                    self.assertEqual(child.stdout.readline(), b'ready\n')
+                    self.event('Interrupt')
+                    self.event('UserPromptSubmit', prompt='resume task')
+                    self.assertIsNone(child.poll())
+                finally:
+                    (self.wt / '.quality/release-child').touch()
+                output, _ = child.communicate(timeout=5)
+                self.assertEqual(child.returncode, 0)
+            return subprocess.CompletedProcess(argv, child.returncode, output)
+
+        with patch.object(g.subprocess, 'run', side_effect=pause_while_running):
+            with self.assertRaisesRegex(ValueError, 'paused or superseded'):
+                self.action('check')
+        self.assertFalse(self.state()['paused'])
+        self.assertNotEqual(self.state()['test']['exit_code'], 0)
+        self.action('check')
+        self.review('code')
+        self.assertIn('VERIFIED', self.event('Stop')['systemMessage'])
+
     def test_check_manifest_changed_after_prerequisites_does_not_execute(self):
         self.prepare(); self.action('check'); self.review('code')
         real_load = g.load
@@ -325,6 +763,29 @@ class GuardTests(unittest.TestCase):
         with patch.object(g, 'load', side_effect=changed_manifest):
             with self.assertRaisesRegex(ValueError, 'manifest changed'): self.action('check')
         self.assertNotEqual(self.state()['test']['exit_code'], 0)
+
+    def test_recursive_manifest_drift_does_not_strand_running_check(self):
+        self.prepare()
+        checks_file = self.wt / '.quality/checks.json'
+        original = checks_file.read_bytes()
+        run = subprocess.run
+
+        def change_manifest_during_subprocess(argv, **kwargs):
+            result = run(argv, **kwargs)
+            if argv[0] == sys.executable:
+                checks_file.write_bytes(OVERNESTED_JSON)
+            return result
+
+        with patch.object(g.subprocess, 'run', side_effect=change_manifest_during_subprocess):
+            with self.assertRaisesRegex(ValueError, 'Plan or source changed'):
+                self.action('check')
+        self.assertEqual(self.state()['test']['status'], 'error')
+        self.assertIn('manifest changed', self.stop_without_recovery())
+        checks_file.write_bytes(original)
+        self.assertIn('did not complete', self.blocked_stop())
+        self.action('check')
+        self.review('code')
+        self.assertIn('VERIFIED', self.event('Stop')['systemMessage'])
 
     def test_existing_unknown_resume_and_other_session_unaffected(self):
         self.session = 'old-session'

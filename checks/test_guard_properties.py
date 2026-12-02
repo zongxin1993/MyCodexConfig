@@ -81,7 +81,7 @@ class GeneratedGuardTests(unittest.TestCase):
                 self.assertEqual(state.get('approved'), expected, trace)
                 self.assertNotIn('test', state, trace)
                 # No generated prompt, resume or plan refresh can supply tests.
-                self.assertIn('run approved checks', ';'.join(fixtures.g.pending(state, final=True)), trace)
+                self.assertIn('run approved checks', ';'.join(fixture.action('status')['missing']), trace)
         finally:
             fixture.tearDown()
 

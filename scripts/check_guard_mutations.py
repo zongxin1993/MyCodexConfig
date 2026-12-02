@@ -12,8 +12,8 @@ MUTATIONS = (
     ('plan-approval-invalidation', 'test_guard.GuardTests.test_plan_approval_requires_exact_hash_and_direct_prompt',
      '            if value != old:', '            if False:  # fault probe: retain stale approval'),
     ('final-test-prerequisite', 'test_mutation_probe.GuardPrerequisiteTests.test_incomplete_test_evidence_cannot_accept',
-     "            reasons.append('run approved checks on current source using guard check')",
-     '            pass  # fault probe: omit completed-check prerequisite'),
+     "    complete = test.get('status') == 'complete'",
+     '    complete = True  # fault probe: omit completed-check prerequisite'),
 )
 RUNNER = '''import json, sys, unittest
 sys.path.insert(0, 'tests')
