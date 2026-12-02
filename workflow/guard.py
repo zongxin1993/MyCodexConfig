@@ -212,7 +212,7 @@ def finding_openers(reviews, kind):
     opened = {}
     for review in reviews:
         if review['kind'] == kind:
-            if review['verdict'] == 'PASS':
+            if review['verdict'] == 'PASS' or (kind == 'code' and review['verdict'] == 'BLOCKED'):
                 for finding in review['closed']:
                     opened.pop(finding, None)
             for finding in review['findings']:
@@ -343,8 +343,10 @@ def completion_reasons(state, store, sid):
     current = [r for r in reviews if r['kind'] == 'code' and r['subject'] == sid
                and r.get('plan') == plan and r.get('run') == test.get('run')
                and r.get('worktree') == state.get('worktree')]
-    if (check_problems or not current or current[-1]['verdict'] != 'PASS'
-            or current[-1].get('check_logs') != digest(test.get('logs'))):
+    if current and current[-1]['verdict'] == 'BLOCKED':
+        reasons.append('latest independent code review on current source is BLOCKED; a passing review is required')
+    elif (check_problems or not current or current[-1]['verdict'] != 'PASS'
+          or current[-1].get('check_logs') != digest(test.get('logs'))):
         reasons.append('obtain independent code review on current source')
     opened = open_findings(reviews, 'code')
     if opened:
@@ -364,6 +366,7 @@ def base_context(state, directory):
             'the exact task_name returned and include the review nonce in the instructions. '
             'Independent reviewer final line protocol: MYCODEX_REVIEW followed by JSON with request=nonce, kind=plan|code, '
             'subject=current plan hash|source snapshot, verdict=PASS|BLOCKED, findings=[stable IDs], closed=[IDs]. '
+            'With current successful checks, a BLOCKED code review may close verified prior findings while reporting other open IDs. '
             'Reviewer must read actual plan/source/tests and codex-quality-review; never merely echo this protocol. '
             'Approval requires the direct user prompt: approve plan <current plan hash>. '
             'Helper: ' + str(helper) + '; arguments: --state-dir '
@@ -441,8 +444,13 @@ def receipt(state, event, store):
         if not isinstance(value[k], list) or len(value[k]) > 100 or any(not isinstance(x, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', x) for x in value[k]):
             raise ValueError('Invalid finding IDs')
     if value['verdict'] == 'PASS' and value['findings']: raise ValueError('PASS cannot contain open findings')
-    if value['verdict'] == 'BLOCKED' and (not value['findings'] or value['closed']):
-        raise ValueError('BLOCKED requires open findings and cannot close findings')
+    if value['verdict'] == 'BLOCKED':
+        if not value['findings']:
+            raise ValueError('BLOCKED requires open findings')
+        if value['kind'] == 'plan' and value['closed']:
+            raise ValueError('BLOCKED plan review cannot close findings')
+        if set(value['findings']).intersection(value['closed']):
+            raise ValueError('A finding cannot be both open and closed in one review')
     expected = state.get('plan', {}).get('hash') if value['kind'] == 'plan' else source_id(state)
     if not plan_current(state) or value['subject'] != expected: raise ValueError('Review has stale subject')
     if value['request'] != dispatched['request'] or value['kind'] != dispatched['kind']: raise ValueError('Review request mismatch')
@@ -452,14 +460,15 @@ def receipt(state, event, store):
         test = state.get('test', {})
         if dispatched['worktree'] != state.get('worktree'):
             raise ValueError('Worktree changed during review')
-        if value['verdict'] == 'PASS':
+        if value['verdict'] == 'PASS' or value['closed']:
+            purpose = 'Code PASS' if value['verdict'] == 'PASS' else 'Closing code findings'
             if test.get('run') != dispatched['run']:
-                raise ValueError('Code PASS requires the check run visible at dispatch')
+                raise ValueError(purpose + ' requires the check run visible at dispatch')
             reasons = check_reasons(state, store, expected)
             if reasons:
-                raise ValueError('Code PASS requires current successful checks: ' + '; '.join(reasons))
+                raise ValueError(purpose + ' requires current successful checks: ' + '; '.join(reasons))
             if dispatched.get('check_logs') != digest(test['logs']):
-                raise ValueError('Code PASS requires the same successful check evidence at review request')
+                raise ValueError(purpose + ' requires the same successful check evidence at review request')
             value['check_logs'] = dispatched['check_logs']
     value.update(agent=agent, plan=dispatched['plan'], run=dispatched.get('run'),
                  worktree=dispatched.get('worktree'))
