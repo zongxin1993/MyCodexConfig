@@ -24,4 +24,6 @@ Reviewer final line (after substantive review, never echo without reviewing):
 MYCODEX_REVIEW {"request":"<nonce>","kind":"plan|code","subject":"<current digest>","verdict":"PASS|BLOCKED","findings":[],"closed":[]}
 ```
 
-Findings and closures refer to concrete issues explained above that line. A self-review is insufficient. Native hooks only cover supported host tool paths; arbitrary shell programs, excluded snapshot inputs and host errors require separate scrutiny. Do not describe this as an operating-system security boundary.
+Findings and closures refer to concrete issues explained above that line. In a `BLOCKED` code re-review, list remaining issues in `findings` and any previously open issues independently verified as fixed in `closed`. The lists must be disjoint. Closing code findings requires the same successful check evidence bound to the review request. The task still requires a current `PASS` code review and no open findings to reach `VERIFIED`. A `BLOCKED` plan review records open findings only. Older receipts without recorded closures still need a re-review to close their findings.
+
+A self-review is insufficient. Native hooks only cover supported host tool paths; arbitrary shell programs, excluded snapshot inputs and host errors require separate scrutiny. Do not describe this as an operating-system security boundary.

@@ -343,6 +343,108 @@ class GuardTests(unittest.TestCase):
         self.prepare(); self.action('check'); self.review('code', 'BLOCKED', ['F-1']); self.review('code', agent='other')
         self.assertIn('F-1', ';'.join(self.action('status')['missing']))
 
+    def test_blocked_rereview_records_partial_closure_and_stays_blocked(self):
+        self.prepare()
+        self.action('check')
+        self.assertIn('obtain independent code review', ';'.join(self.action('status')['missing']))
+        self.review('code', 'BLOCKED', ['FIXED', 'STILL-OPEN'])
+        self.assertIn('review on current source is BLOCKED', ';'.join(self.action('status')['missing']))
+
+        (self.wt / 'code.py').write_text('VALUE = 2\n')
+        self.action('check')
+        self.assertIn('obtain independent code review', ';'.join(self.action('status')['missing']))
+        self.assertEqual(self.review('code', 'BLOCKED', ['STILL-OPEN'], closed=['FIXED']), {})
+        current = self.state()
+        self.assertEqual(g.open_findings(current['reviews'], 'code'), {'STILL-OPEN'})
+        self.assertEqual(current['reviews'][-1]['check_logs'], g.digest(current['test']['logs']))
+        reason = self.blocked_stop()
+        self.assertIn('review on current source is BLOCKED', reason)
+        self.assertIn('STILL-OPEN', reason)
+        self.assertNotIn('FIXED', reason)
+
+        (self.wt / 'code.py').write_text('VALUE = 3\n')
+        self.action('check')
+        self.review('code', closed=['STILL-OPEN'])
+        self.assertIn('VERIFIED', self.event('Stop')['systemMessage'])
+
+    def test_blocked_rereview_rejects_closure_without_successful_checks(self):
+        self.prepare()
+        self.set_checks([sys.executable, '-c', 'raise SystemExit(1)'])
+        self.action('check')
+        self.assertEqual(self.review('code', 'BLOCKED', ['OPEN']), {})
+        previous = self.state()['reviews']
+        result = self.review('code', 'BLOCKED', ['NEW'], closed=['OPEN'])
+        self.assertIn('requires current successful checks', result['systemMessage'])
+        self.assertEqual(self.state()['reviews'], previous)
+
+    def test_blocked_rereview_rejects_closure_after_check_run_changes(self):
+        self.prepare()
+        self.action('check')
+        self.review('code', 'BLOCKED', ['OPEN'])
+        previous = self.state()
+        event = self.event
+
+        def rerun_before_receipt(name, **kwargs):
+            if name == 'SubagentStop':
+                self.action('check')
+            return event(name, **kwargs)
+
+        with patch.object(self, 'event', side_effect=rerun_before_receipt):
+            result = self.review('code', 'BLOCKED', ['NEW'], closed=['OPEN'])
+        self.assertIn('check run visible at dispatch', result['systemMessage'])
+        current = self.state()
+        self.assertNotEqual(current['test']['run'], previous['test']['run'])
+        self.assertEqual(current['reviews'], previous['reviews'])
+
+    def test_blocked_rereview_rejects_invalid_closures(self):
+        self.prepare()
+        self.action('check')
+        self.review('code', 'BLOCKED', ['OPEN'])
+        self.review('plan', 'BLOCKED', ['PLAN-OPEN'])
+        previous = self.state()['reviews']
+        for kind, findings, closed, diagnostic in (
+            ('code', ['NEW'], ['UNKNOWN'], 'Closure must bind'),
+            ('code', ['OPEN'], ['OPEN'], 'both open and closed'),
+            ('code', [], ['OPEN'], 'requires open findings'),
+            ('plan', ['PLAN-NEW'], ['PLAN-OPEN'], 'cannot close findings'),
+        ):
+            with self.subTest(kind=kind, findings=findings, closed=closed):
+                result = self.review(kind, 'BLOCKED', findings, closed=closed)
+                self.assertIn(diagnostic, result['systemMessage'])
+                self.assertEqual(self.state()['reviews'], previous)
+
+    def test_blocked_rereview_cannot_close_finding_reopened_after_dispatch(self):
+        self.prepare()
+        self.action('check')
+        self.review('code', 'BLOCKED', ['OPEN'])
+        previous = self.state()['reviews']
+        event = self.event
+
+        def reopen_before_receipt(name, **kwargs):
+            if name == 'SubagentStop' and kwargs['agent_id'] == 'closer':
+                self.assertEqual(self.review('code', 'BLOCKED', ['OPEN'], agent='reopener'), {})
+            return event(name, **kwargs)
+
+        with patch.object(self, 'event', side_effect=reopen_before_receipt):
+            result = self.review('code', 'BLOCKED', ['NEW'], closed=['OPEN'], agent='closer')
+        self.assertIn('Closure must bind', result['systemMessage'])
+        current = self.state()['reviews']
+        self.assertEqual(len(current), len(previous) + 1)
+        self.assertEqual(g.finding_openers(current, 'code'), {'OPEN': current[-1]['request']})
+
+    def test_unrecognized_code_verdict_cannot_verify_or_close_findings(self):
+        self.prepare()
+        self.action('check')
+        self.review('code', 'BLOCKED', ['OPEN'])
+        self.review('code', closed=['OPEN'])
+        self.assertEqual(self.action('status')['missing'], [])
+        store = g.Store(self.states, self.session)
+        with store.locked() as state:
+            state['reviews'][-1]['verdict'] = 'UNRECOGNIZED'
+        reason = self.blocked_stop()
+        self.assertIn('obtain independent code review', reason)
+        self.assertIn('close findings: OPEN', reason)
+
     def test_reopened_finding_survives_retest_and_worktree_rebind(self):
         self.prepare(); self.action('check'); self.review('code', 'BLOCKED', ['F-1'])
         self.review('code', closed=['F-1'])
