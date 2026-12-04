@@ -99,6 +99,14 @@
             "type": "string",
             "minLength": 1
           },
+          "evidence_run_id": {
+            "type": "string",
+            "pattern": "[A-Za-z0-9_.-]+"
+          },
+          "evidence_dir": {
+            "type": "string",
+            "minLength": 1
+          },
           "environment": {
             "type": "object",
             "properties": {

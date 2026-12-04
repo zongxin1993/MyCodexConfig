@@ -108,11 +108,15 @@ def payload(ast_grep=None):
     # The activation evaluator is shipped with its existing validation helper.
     paths.extend(p for name in ('evaluate_workflow.py', 'evaluate_engineering.py', 'check_architecture.py',
                                'validate_native.py', 'check_cpp_fixture.py',
-                               'check_rust_fixture.py', 'check_rust_mutations.py')
+                               'check_rust_fixture.py', 'check_rust_mutations.py',
+                               'check_rust_semantic_evidence.py')
                  if (p := ROOT / 'scripts' / name).is_file())
     for directory in ('workflow', 'schemas', 'examples', 'resources', 'skills'):
         paths.extend(p for p in (ROOT / directory).rglob('*')
-                     if p.is_file() and not any(part in ('__pycache__', 'target', '.private', '.git') for part in p.relative_to(ROOT).parts) and p.suffix != '.pyc')
+                     if p.is_file()
+                     and not p.name.startswith('._')
+                     and not any(part in ('__pycache__', 'target', '.private', '.git') for part in p.relative_to(ROOT).parts)
+                     and p.suffix != '.pyc')
     result = {p.relative_to(ROOT).as_posix(): p.read_bytes() for p in sorted(paths)}
     if ast_grep is not None:
         binary = Path(ast_grep).resolve(strict=True)
@@ -270,7 +274,8 @@ def install(home, context7=True, ast_grep=None, workflow_hooks=None):
         if destination.exists() and (not (destination / 'SKILL.md').is_file() or MARKER not in (destination / 'SKILL.md').read_text()):
             raise ValueError('Foreign skill collision: ' + name.name)
         for p in name.rglob('*'):
-            if p.is_file(): desired[destination / p.relative_to(name)] = p.read_text().replace('@RUNTIME@', str(release)).encode()
+            if p.is_file() and not p.name.startswith('._'):
+                desired[destination / p.relative_to(name)] = p.read_text().replace('@RUNTIME@', str(release)).encode()
     settings = home / '.config/mycodexconfig/settings.json'; safe(settings)
     if not settings.exists(): desired[settings] = b'{"projects": []}\n'
     snapshots = {config: old_config_bytes, hook_config: old_hooks}

@@ -1,0 +1,15 @@
+[profile.evidence]
+default-filter = "not test(=profile_specific)"
+retries = 0
+
+[profile.evidence.junit]
+path = "junit.xml"
+report-skipped = "all"
+report-name = "nav-project-evidence"
+
+[profile.flaky]
+retries = 1
+
+[profile.flaky.junit]
+path = "junit.xml"
+report-skipped = "all"

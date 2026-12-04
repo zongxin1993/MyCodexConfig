@@ -16,25 +16,30 @@ spec = importlib.util.spec_from_file_location('rust_checks', ROOT / 'scripts/che
 checks = importlib.util.module_from_spec(spec); spec.loader.exec_module(checks)
 
 
+def receipt(code, stdout, stderr=''):
+    return {'exit_code': code, 'stdout': stdout, 'stderr': stderr, 'timed_out': False,
+            'duration': 0.0}
+
+
 class RustReceiptTests(unittest.TestCase):
     def test_zero_or_skipped_native_rust_tests_block_acceptance(self):
         for output in ('test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured\n',
                        'test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured\n', 'unrecognized output'):
             with self.subTest(output=output), tempfile.TemporaryDirectory() as td:
                 root = Path(td) / 'source'; root.mkdir(); (root / 'Cargo.toml').write_text('fixture')
-                def run(argv, **kwargs):
-                    return subprocess.CompletedProcess(argv, 0, output if argv[:2] == ['cargo', 'test'] else 'version fixture', '')
-                with patch.object(checks.subprocess, 'run', side_effect=run):
+                def run(argv, *args):
+                    return receipt(0, output if argv[:2] == ['cargo', 'test'] else 'version fixture')
+                with patch.object(checks, 'run_logged', side_effect=run):
                     result = checks.check(root, Path(td) / 'logs')
                 self.assertEqual(result['status'], 'BLOCKED')
 
     def test_required_failure_is_preserved_and_blocks(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / 'src'; root.mkdir(); (root / 'Cargo.toml').write_text('fixture')
-            def run(args, **kwargs):
+            def run(args, *context):
                 failed = args[:2] == ['cargo', 'clippy'] and '-D' in args
-                return subprocess.CompletedProcess(args, 17 if failed else 0, 'original stdout\n', 'original stderr\n')
-            with patch.object(checks.subprocess, 'run', side_effect=run):
+                return receipt(17 if failed else 0, 'original stdout\n', 'original stderr\n')
+            with patch.object(checks, 'run_logged', side_effect=run):
                 result = checks.check(root, Path(td) / 'logs')
             self.assertEqual(result['status'], 'BLOCKED')
             self.assertEqual(result['checks'][2]['exit_code'], 17)
@@ -44,10 +49,10 @@ class RustReceiptTests(unittest.TestCase):
     def test_changed_source_invalidates_green_commands(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / 'src'; root.mkdir(); manifest = root / 'Cargo.toml'; manifest.write_text('old')
-            def run(args, **kwargs):
+            def run(args, *context):
                 if args[:2] == ['cargo', 'build']: manifest.write_text('changed')
-                return subprocess.CompletedProcess(args, 0, 'ok', '')
-            with patch.object(checks.subprocess, 'run', side_effect=run):
+                return receipt(0, 'ok')
+            with patch.object(checks, 'run_logged', side_effect=run):
                 result = checks.check(root, Path(td) / 'logs')
             self.assertFalse(result['source_unchanged'])
             self.assertEqual(result['status'], 'BLOCKED')

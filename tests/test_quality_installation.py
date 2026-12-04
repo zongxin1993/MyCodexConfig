@@ -34,7 +34,9 @@ class QualityInstallationTests(unittest.TestCase):
             for relative in ('workflow/environment.py', 'scripts/evaluate_workflow.py',
                              'scripts/validate_native.py', 'examples/workflow-evals.json',
                              'scripts/check_cpp_fixture.py', 'scripts/check_rust_fixture.py',
-                             'scripts/check_rust_mutations.py', 'skills/codex-cpp-workflow/SKILL.md'):
+                             'scripts/check_rust_mutations.py',
+                             'scripts/check_rust_semantic_evidence.py',
+                             'skills/codex-cpp-workflow/SKILL.md'):
                 self.assertTrue((release / relative).is_file(), relative)
             command = subprocess.run([sys.executable, str(release / 'scripts/evaluate_workflow.py'), '--help'],
                 cwd=home, capture_output=True, text=True, timeout=10)

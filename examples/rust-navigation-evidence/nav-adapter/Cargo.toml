@@ -1,0 +1,10 @@
+[package]
+name = "nav-adapter"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+alternate = []
+
+[dependencies]
+nav-core = { path = "../nav-core" }

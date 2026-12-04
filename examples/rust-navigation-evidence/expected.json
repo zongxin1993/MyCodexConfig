@@ -1,0 +1,219 @@
+{
+  "version": 1,
+  "navigation": {
+    "queries": [
+      {
+        "id": "definition-selected",
+        "method": "definition",
+        "path": "nav-app/src/lib.rs",
+        "line": 4,
+        "character": 22
+      },
+      {
+        "id": "definition-dispatch",
+        "method": "definition",
+        "path": "nav-app/src/lib.rs",
+        "line": 4,
+        "character": 12
+      },
+      {
+        "id": "implementation-render",
+        "method": "implementation",
+        "path": "nav-core/src/lib.rs",
+        "line": 0,
+        "character": 10
+      }
+    ],
+    "default": {
+      "definition-selected": [
+        [
+          "nav-adapter/src/lib.rs",
+          2,
+          11
+        ]
+      ],
+      "definition-dispatch": [
+        [
+          "nav-core/src/lib.rs",
+          14,
+          7
+        ]
+      ],
+      "implementation-render": [
+        [
+          "nav-adapter/src/lib.rs",
+          4,
+          16
+        ]
+      ]
+    },
+    "alternate": {
+      "definition-selected": [
+        [
+          "nav-adapter/src/lib.rs",
+          11,
+          11
+        ]
+      ],
+      "definition-dispatch": [
+        [
+          "nav-core/src/lib.rs",
+          14,
+          7
+        ]
+      ],
+      "implementation-render": [
+        [
+          "nav-adapter/src/lib.rs",
+          4,
+          16
+        ],
+        [
+          "nav-adapter/src/lib.rs",
+          14,
+          16
+        ]
+      ]
+    },
+    "references": {
+      "query": {
+        "id": "references-render",
+        "method": "references",
+        "path": "nav-core/src/lib.rs",
+        "line": 0,
+        "character": 10
+      },
+      "locations": [
+        [
+          "nav-adapter/src/lib.rs",
+          0,
+          14
+        ],
+        [
+          "nav-adapter/src/lib.rs",
+          4,
+          5
+        ],
+        [
+          "nav-adapter/src/lib.rs",
+          14,
+          5
+        ],
+        [
+          "nav-adapter/tests/contract.rs",
+          1,
+          14
+        ],
+        [
+          "nav-core/src/lib.rs",
+          14,
+          29
+        ]
+      ]
+    }
+  },
+  "cargo": {
+    "alternate_feature": "nav-adapter/alternate",
+    "diagnostic_codes": [
+      "E0308",
+      "clippy::needless_return"
+    ],
+    "commands": {
+      "fmt": [
+        "cargo",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "check-default": [
+        "cargo",
+        "check",
+        "--workspace",
+        "--all-targets",
+        "--locked",
+        "--offline",
+        "--message-format=json"
+      ],
+      "check-alternate": [
+        "cargo",
+        "check",
+        "--workspace",
+        "--all-targets",
+        "--locked",
+        "--offline",
+        "--message-format=json",
+        "--features",
+        "nav-adapter/alternate"
+      ],
+      "clippy": [
+        "cargo",
+        "clippy",
+        "--workspace",
+        "--all-targets",
+        "--locked",
+        "--offline",
+        "--message-format=json",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "test": [
+        "cargo",
+        "test",
+        "--workspace",
+        "--locked",
+        "--offline"
+      ],
+      "doctest": [
+        "cargo",
+        "test",
+        "--workspace",
+        "--doc",
+        "--locked",
+        "--offline"
+      ],
+      "fault-default": [
+        "cargo",
+        "check",
+        "--package",
+        "nav-app",
+        "--lib",
+        "--locked",
+        "--offline",
+        "--message-format=json"
+      ],
+      "fault-alternate": [
+        "cargo",
+        "check",
+        "--package",
+        "nav-app",
+        "--lib",
+        "--locked",
+        "--offline",
+        "--message-format=json",
+        "--features",
+        "nav-adapter/alternate"
+      ],
+      "fault-clippy": [
+        "cargo",
+        "clippy",
+        "--package",
+        "nav-app",
+        "--lib",
+        "--locked",
+        "--offline",
+        "--message-format=json",
+        "--",
+        "-D",
+        "warnings"
+      ]
+    }
+  },
+  "nextest": {
+    "tests": [
+      "nextest.nav-adapter.contract.dispatch_contract",
+      "nextest.nav-app.contract.dispatch_contract"
+    ]
+  }
+}

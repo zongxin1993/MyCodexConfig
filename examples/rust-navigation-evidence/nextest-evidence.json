@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "argv": [
+    "cargo",
+    "nextest"
+  ],
+  "profile": "evidence",
+  "default_profile": "default",
+  "cargo_profile": "test",
+  "filterset": "not test(=profile_specific)",
+  "features": [],
+  "retries": 0,
+  "flaky_policy": "blocked",
+  "required": [
+    {
+      "id": "nextest.nav-adapter.contract.dispatch_contract",
+      "package": "nav-adapter",
+      "target": "contract",
+      "test": "dispatch_contract",
+      "acceptance": [
+        "AC4"
+      ]
+    },
+    {
+      "id": "nextest.nav-app.contract.dispatch_contract",
+      "package": "nav-app",
+      "target": "contract",
+      "test": "dispatch_contract",
+      "acceptance": [
+        "AC4"
+      ]
+    }
+  ]
+}

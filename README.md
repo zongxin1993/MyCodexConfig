@@ -27,7 +27,7 @@
 | --- | --- |
 | Python | 项目原生测试、静态 import 边界检查，以及配置自身的回归测试 |
 | C/C++ | 工具链与构建配置识别、CMake/CTest、Debug/Release、按风险选择的 sanitizer 检查，以及 CMake target 依赖边界 |
-| Rust | Cargo、rustfmt、Clippy、测试及 feature/target 选择，crate 依赖边界，以及所有权、错误传播等诊断参考 |
+| Rust | rust-analyzer 只读语义导航，Cargo 与 nextest 验收证据，feature/target 选择、crate 依赖边界及编译诊断参考 |
 | 其他语言 | 使用项目已有的构建、测试和静态分析工具，按实际能力选择检查 |
 
 另外提供需求变更追溯、逐项测试结果关联、属性测试与变异测试的选择指南，以及真实 Codex 编码评测脚本。依赖图检查有明确范围：crate 或构建 target 的检查，不能代替所有模块、调用关系和接口兼容性检查。
@@ -81,11 +81,21 @@ python3 install.py --without-context7
 
 也可以明确要求“使用 `codex-workflow`”。过程中应看到阶段、工作目录、检查结果和缺失证据。技能选择和 MCP 是否可用，需要以当前会话实际调用为准。
 
+## Rust 语义导航与验收证据
+
+- **语义导航**支持已保存 Rust 源文件中的定义、引用和 trait 实现查询。使用 `codex-rust-workflow`，明确工作区、工具链、target 和 features。导航使用离线的只读工作区并禁用 build scripts 和 proc macros。
+- **Cargo 证据**从项目批准的命令采集真实退出状态、编译诊断及其主位置。**nextest 证据**使用项目的 profile 和必跑用例清单，把测试身份、原始输出、JUnit 和本次源码快照绑定起来。通过的用例可导出 manifest，用于验收追溯。
+- **工具按需准备。** Rust 导航需要兼容的 rust-analyzer 工具链及可用的系统隔离机制。macOS 使用 Seatbelt，Linux 使用 bubblewrap。macOS Desktop 的外层沙箱若阻止启动 Seatbelt，可通过宿主的正式审批入口单独重试导航命令，候选工具仍执行只读隔离和能力探测。逐用例证据需要 cargo-nextest。
+
+入口和项目配置见 [Rust 工作流技能](skills/codex-rust-workflow/SKILL.md)，可运行样例见 [Rust 验收 fixture](examples/rust-navigation-evidence)。
+
 ## 可以达到什么效果
 
 这套配置希望让 AI 开发过程更容易检查：需求和实现之间有对应关系，代码经过项目原生验证，审查问题能追踪到修复，交付时能说清楚做了什么、检查了什么、还缺什么。
 
 项目自身已运行 Python 回归测试、真实 C++/Rust 编译和行为检查，以及 Python/C++/Rust 的真实 Codex 实施—独立审查—修复闭环。具体环境、结果和限制保存在验收记录中。
+
+Rust 新入口已在 macOS Desktop 的独立会话中验证。真实 rust-analyzer 返回了预期定义位置，两个 nextest 必跑用例通过，原始回执可重新校验。独立 CLI 宿主验收尚待完成。Linux CI 结果以 GitHub Actions 运行记录为准。
 
 它仍然依赖模型能力、工具权限和测试设计。通过示例或一次模型评测，不代表所有业务工程都正确。可选 hooks 也需要宿主实际支持并信任后才能发挥作用；worktree 和流程提示不能代替操作系统沙箱。Desktop、其他平台和不同工具链需要各自验证。
 

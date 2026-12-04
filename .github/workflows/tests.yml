@@ -47,6 +47,44 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
       - run: python3 scripts/check_rust_fixture.py --root examples/rust-reservation --evidence /tmp/rust-evidence
       - run: python3 scripts/check_rust_mutations.py --root examples/rust-reservation --evidence /tmp/rust-mutations
+  rust-semantic-evidence:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        lane:
+          - navigation
+          - cargo-evidence
+          - nextest-evidence
+          - evidence-negative
+          - comparison-cold
+          - comparison-warm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - run: sudo apt-get update
+      - run: sudo apt-get install -y bubblewrap
+      - run: rustup toolchain install stable --profile minimal --component rust-analyzer,clippy,rustfmt
+      - run: rustup default stable
+      - run: python3.11 scripts/check_rust_semantic_evidence.py --root examples/rust-navigation-evidence --lane "${{ matrix.lane }}"
+        env:
+          MYCODEX_EVIDENCE_DIR: ${{ runner.temp }}/rust-semantic-evidence/${{ matrix.lane }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rust-semantic-${{ matrix.lane }}
+          include-hidden-files: true
+          path: |
+            ${{ runner.temp }}/rust-semantic-evidence/${{ matrix.lane }}
+            !${{ runner.temp }}/rust-semantic-evidence/${{ matrix.lane }}/**/.git
+            !${{ runner.temp }}/rust-semantic-evidence/${{ matrix.lane }}/**/.git/**
+            !${{ runner.temp }}/rust-semantic-evidence/${{ matrix.lane }}/**/target*/**
+            !${{ runner.temp }}/rust-semantic-evidence/${{ matrix.lane }}/**/__pycache__/**
   cpp-fixture:
     runs-on: ubuntu-latest
     strategy:

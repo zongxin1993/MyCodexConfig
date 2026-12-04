@@ -1,0 +1,3 @@
+[workspace]
+members = ["nav-core", "nav-adapter", "nav-app"]
+resolver = "2"

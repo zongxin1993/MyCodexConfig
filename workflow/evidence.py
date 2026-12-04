@@ -29,7 +29,12 @@ def _collect(root, contract, policy, output):
     atomic_json(runs / (run_id + '-started.json'), {'run_id': run_id, 'contract_id': contract_id(contract),
         'policy_id': digest(policy), 'environment_recorded': True})
     atomic_json(latest, index)
-    lanes = [run_lane(root, lane, output) for lane in policy['lanes']]
+    lane_root = Path(output).resolve() / run_id
+    lanes = [
+        run_lane(root, lane, lane_root / lane['id'], run_id=run_id,
+                 evidence_dir=lane_root / lane['id'] / 'rust-evidence')
+        for lane in policy['lanes']
+    ]
     result = {'version': 1, 'run_id': run_id, 'contract_id': contract_id(contract), 'policy_id': digest(policy),
               'snapshot_id': snapshot(root)['id'], 'lanes': lanes}
     atomic_json(runs / (run_id + '.json'), result)
@@ -84,7 +89,17 @@ def validate_evidence(root, contract, policy, evidence):
         if lane['before'] != current or lane['after'] != current: errors.append('Lane tested different bytes')
         try:
             p = Path(lane['log'])
-            if p.is_symlink() or hashlib.sha256(p.read_bytes()).hexdigest() != lane['log_sha256']:
+            raw = p.read_bytes() if not p.is_symlink() else b''
+            if p.is_symlink() or hashlib.sha256(raw).hexdigest() != lane['log_sha256']:
                 errors.append('Log changed')
+            elif config['parser'] == 'json':
+                try:
+                    record = json.loads(raw)
+                except (ValueError, UnicodeError):
+                    record = None
+                if (isinstance(record, dict) and isinstance(record.get('format'), str)
+                        and record['format'].startswith('rust-')):
+                    from .rust_evidence import validate_rust_lane
+                    errors.extend(validate_rust_lane(root, lane, record))
         except OSError: errors.append('Missing log')
     return errors

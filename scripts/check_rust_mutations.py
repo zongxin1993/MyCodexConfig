@@ -5,10 +5,10 @@ import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import tempfile
+import time
 
-from check_rust_fixture import source_hashes
+from check_rust_fixture import run_logged, source_hashes
 
 MUTATIONS = (
     ('zero-precedence', 'if requested == 0 {', 'if requested == 0 && available != 0 {'),
@@ -31,6 +31,7 @@ def check(root, evidence):
     for p in (root, *root.rglob('*')):
         if p.is_symlink(): raise ValueError('Symlink fixture source refused')
     evidence.mkdir(parents=True, mode=0o700, exist_ok=False)
+    deadline = time.monotonic() + 105
     before = source_hashes(root); records = []
     with tempfile.TemporaryDirectory(prefix='rust-probes-') as directory:
         copy = Path(directory) / 'source'
@@ -39,13 +40,9 @@ def check(root, evidence):
         env = os.environ.copy(); env['CARGO_TARGET_DIR'] = str(evidence / 'target')
         def run(label, extra=()):
             argv = ['cargo', 'test', '--locked', '--offline', '--test', 'properties', *extra]
-            try:
-                r = subprocess.run(argv, cwd=copy, env=env, capture_output=True, text=True, timeout=180)
-                code, stdout, stderr = r.returncode, r.stdout, r.stderr
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                code, stdout, stderr = None, '', str(exc)
-            log = evidence / (label + '.log'); log.write_text(stdout + stderr); log.chmod(0o600)
-            return {'command': argv, 'exit_code': code, 'stdout': stdout, 'stderr': stderr, 'log': log.name}
+            row = run_logged(argv, copy, env, evidence, label, deadline)
+            log = evidence / (label + '.log'); log.write_text(row['stdout'] + row['stderr']); log.chmod(0o600)
+            return {**row, 'command': argv, 'log': log.name}
         baseline = run('baseline')
         valid_baseline = (baseline['exit_code'] == 0 and 'running 2 tests' in baseline['stdout']
                           and '2 passed; 0 failed; 0 ignored' in baseline['stdout'])

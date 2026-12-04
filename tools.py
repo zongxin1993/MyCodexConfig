@@ -43,6 +43,15 @@ def main():
     a = sub.add_parser('ast'); a.add_argument('--root', required=True); a.add_argument('--language', required=True)
     a.add_argument('--pattern', required=True); a.add_argument('--bin', default=str(Path(__file__).resolve().parent / 'bin/ast-grep') if (Path(__file__).resolve().parent / 'bin/ast-grep').is_file() else 'ast-grep'); a.add_argument('files', nargs='+')
     a = sub.add_parser('worktree'); a.add_argument('--root', required=True)
+    a = sub.add_parser('rust-navigation')
+    a.add_argument('--root', required=True)
+    a.add_argument('--workspace', required=True)
+    a.add_argument('--toolchain', required=True)
+    a.add_argument('--cache')
+    a.add_argument('--feature', action='append', default=[])
+    a.add_argument('--target')
+    a.add_argument('--queries', required=True, type=json.loads)
+    a.add_argument('--timeout', type=int, default=25)
     args = p.parse_args()
     try:
         root = Path(args.root).resolve(strict=True)
@@ -53,6 +62,19 @@ def main():
             binary = str(Path(args.bin).resolve(strict=True)) if Path(args.bin).is_absolute() else tool(args.bin)
             value = run([binary, 'run', '--lang', args.language, '--pattern', args.pattern, '--json=compact', '--', *map(str, files)], root)
             if value['exit_code'] not in (0, 1): raise ValueError(value['stderr'])
+        elif args.action == 'rust-navigation':
+            from workflow.rust_lsp import AnalyzerError
+            from workflow.rust_navigation import navigate
+            from workflow.rust_sandbox import IsolationError
+            try:
+                value = navigate(root, args.workspace, args.toolchain, args.feature, args.target,
+                                 args.queries, args.timeout, source, args.cache)
+            except (IsolationError, AnalyzerError, EOFError, TimeoutError, FileNotFoundError) as exc:
+                statuses = {IsolationError: 'RESTRICTED', AnalyzerError: 'LOAD_OR_QUERY_FAILED',
+                            EOFError: 'PROCESS_EXITED', TimeoutError: 'TIMEOUT',
+                            FileNotFoundError: 'TOOL_OR_INPUT_UNAVAILABLE'}
+                print(json.dumps({'status': statuses[type(exc)], 'reason': str(exc)}, ensure_ascii=False))
+                return 2
         else:
             output = subprocess.check_output(['git', '-C', str(root), 'rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir', '--show-toplevel'], text=True).splitlines()
             parent = subprocess.check_output(['git', '-C', str(root), 'rev-parse', '--show-superproject-working-tree'], text=True).strip()
