@@ -23,6 +23,9 @@ VERSION = 1
 CHECK_LOG_VERSION = 2
 MAX_BYTES = 2_000_000
 MAX_CHECKS = 12
+DEFAULT_CHECK_TIMEOUT_SECONDS = 120
+# POSIX subprocess may use poll(), whose signed 32-bit timeout is in milliseconds.
+MAX_CHECK_TIMEOUT_SECONDS = 2_147_483
 REVIEW_PREFIX = 'MYCODEX_REVIEW '
 DEV = re.compile(r'implement|fix|refactor|develop|add .*(?:function|feature|test)|实现|开发|修复|重构|增加.*(?:功能|测试)|按.*方案.*实施', re.I)
 READONLY = re.compile(r'^(?:只读|先只|评估|调研|解释|翻译|translate|explain|read.only|review only)', re.I)
@@ -169,14 +172,36 @@ def valid_root(state, path):
     return fact
 
 
+def parse_checks(manifest):
+    if not isinstance(manifest, list) or not 1 <= len(manifest) <= MAX_CHECKS:
+        raise ValueError(f'Declare 1..{MAX_CHECKS} approved checks')
+    checks = []
+    for index, entry in enumerate(manifest, start=1):
+        argv = entry
+        timeout = DEFAULT_CHECK_TIMEOUT_SECONDS
+        if isinstance(entry, dict):
+            if entry.keys() != {'argv', 'timeout_seconds'}:
+                raise ValueError(f'Invalid check {index}: expected argv and timeout_seconds fields')
+            argv = entry['argv']
+            timeout = entry['timeout_seconds']
+            if type(timeout) is not int or not 1 <= timeout <= MAX_CHECK_TIMEOUT_SECONDS:
+                raise ValueError(f'Invalid check {index}: timeout_seconds must be an integer '
+                                 f'from 1 to {MAX_CHECK_TIMEOUT_SECONDS}')
+        if (not isinstance(argv, list) or not argv
+                or any(not isinstance(arg, str) or not arg or len(arg) > 4000 for arg in argv)):
+            raise ValueError(f'Invalid check {index}: invalid argv')
+        checks.append((argv, timeout))
+    return checks
+
+
 def current_checks(state):
     plan = state.get('plan')
     if not plan:
         return None
     try:
-        checks = load(plan['checks_file'])
-        if plan_digest(plan, checks) == plan['hash']:
-            return checks
+        manifest = load(plan['checks_file'])
+        if plan_digest(plan, manifest) == plan['hash']:
+            return parse_checks(manifest)
     except (OSError, ValueError):
         pass
     return None
@@ -285,7 +310,7 @@ def check_log_outcome(test, store, worktree, checks, *, complete):
         if (value['source'] != test['source'] or value['cwd'] != worktree or type(log_exit) is not int
                 or not isinstance(value['output'], str) or not isinstance(argv, list) or not argv
                 or any(not isinstance(arg, str) or not arg for arg in argv)
-                or (checks is not None and argv != checks[index])
+                or (checks is not None and argv != checks[index][0])
                 or (timed_out and log_exit != 124)):
             raise ValueError('Invalid check log')
 
@@ -771,14 +796,10 @@ def cli(args):
             file = safe(Path(root) / args.file); checks_file = safe(Path(root) / args.checks)
             for path in (file, checks_file):
                 if Path(root) not in path.resolve().parents: raise ValueError('Plan outside repository')
-            text = plan_text(file); checks = load(checks_file)
+            text = plan_text(file); manifest = load(checks_file)
             if not text.strip() or len(text) > 100000: raise ValueError('Empty/oversized plan')
-            if not isinstance(checks, list) or not 1 <= len(checks) <= MAX_CHECKS:
-                raise ValueError(f'Declare 1..{MAX_CHECKS} approved check argv arrays')
-            for argv in checks:
-                if not isinstance(argv, list) or not argv or any(not isinstance(x, str) or not x or len(x) > 4000 for x in argv):
-                    raise ValueError('Invalid check argv')
-            value = digest({'text': text, 'checks': checks})
+            parse_checks(manifest)
+            value = digest({'text': text, 'checks': manifest})
             old = state.get('plan', {}).get('hash')
             state['plan'] = {'file': str(file), 'checks_file': str(checks_file), 'hash': value}
             if value != old:
@@ -839,16 +860,17 @@ def run_checks(store):
                              'exit_code': None, 'logs': [], 'log_version': CHECK_LOG_VERSION}
             state['phase'] = 'checking'
 
-        checks = load(plan['checks_file'])
-        if plan_digest(plan, checks) != plan['hash']:
+        manifest = load(plan['checks_file'])
+        if plan_digest(plan, manifest) != plan['hash']:
             raise ValueError('Plan/check manifest changed before execution')
-        for index, argv in enumerate(checks):
+        checks = parse_checks(manifest)
+        for index, (argv, timeout) in enumerate(checks):
             with store.locked() as state:
                 running_check(state, run)
             timed_out = False
             try:
                 result = subprocess.run(argv, cwd=worktree, stdout=subprocess.PIPE,
-                                        stderr=subprocess.STDOUT, timeout=120)
+                                        stderr=subprocess.STDOUT, timeout=timeout)
                 code, output = result.returncode, result.stdout
             except subprocess.TimeoutExpired as exc:
                 timed_out = True

@@ -11,7 +11,7 @@ python3 <helper> status --state-dir <directory> --session <actual-id>
 For a substantive development task:
 
 1. Read this workflow's full SKILL.md. Call the actual `quality_info` tool if exposed. If missing, record `mcp-missing` with the helper and explain degraded operation. Missing MCP cannot produce VERIFIED acceptance.
-2. Use a real linked worktree in the same repository. Bind it with `bind --root <worktree>`. Keep the primary checkout read-only. Create the plan and a JSON array of approved check argument arrays in that worktree's planning directory. Record them with `plan --root <worktree> --file <plan.md> --checks <checks.json>`.
+2. Use a real linked worktree in the same repository. Bind it with `bind --root <worktree>`. Keep the primary checkout read-only. Create the plan and its [check manifest](#check-manifest) in that worktree's planning directory. Record them with `plan --root <worktree> --file <plan.md> --checks <checks.json>`.
 3. Present the concrete plan, checks and returned plan digest to the user. The guard recognizes only an entire direct user prompt `批准计划 <sha256>` or `approve plan <sha256>`. A quoted approval, a recovery message, test fixture text and the coordinator's own statement cannot approve the plan. Changed plan or checks require approval of the new digest.
 4. Call `review-request --kind plan`, then dispatch a fresh independent reviewer with that exact nonce, current subject digest, actual files and codex-quality-review. For the collaboration tool, use the returned `task_name` exactly and `fork_turns="none"`; carry the nonce separately in the reviewer instructions. Preserve the native dispatch receipt. Unknown or unmatched identities cannot establish independent review.
 5. Implement only in the bound worktree. Run the recorded commands with `check`. Keep original output and exit codes. This is an engineering evidence helper, not a sandbox. Checks must exercise the requirements and use the repository's native verification rules.
@@ -27,3 +27,18 @@ MYCODEX_REVIEW {"request":"<nonce>","kind":"plan|code","subject":"<current diges
 Findings and closures refer to concrete issues explained above that line. In a `BLOCKED` code re-review, list remaining issues in `findings` and any previously open issues independently verified as fixed in `closed`. The lists must be disjoint. Closing code findings requires the same successful check evidence bound to the review request. The task still requires a current `PASS` code review and no open findings to reach `VERIFIED`. A `BLOCKED` plan review records open findings only. Older receipts without recorded closures still need a re-review to close their findings.
 
 A self-review is insufficient. Native hooks only cover supported host tool paths; arbitrary shell programs, excluded snapshot inputs and host errors require separate scrutiny. Do not describe this as an operating-system security boundary.
+
+## Check manifest
+
+`checks.json` is a JSON array of 1 to 12 checks, executed in order. An argument array uses the existing 120-second timeout. To set a timeout for one check, use an object with exactly `argv` and `timeout_seconds`. `argv` is a nonempty array of nonempty strings. `timeout_seconds` must be an integer from 1 to 2147483 inclusive. Both forms can appear in the same manifest.
+
+```json
+[
+  ["git", "diff", "--check"],
+  {"argv": ["python3", "scripts/unit_tests.py"], "timeout_seconds": 600}
+]
+```
+
+The plan digest covers the parsed manifest and plan text before defaults are applied. Even a timeout-only change requires approval of the new digest and a new independent plan review. Run the newly approved checks before requesting independent code review.
+
+When a check times out, the guard keeps any captured output, records `timed_out` as `true` with exit code `124`, and stops before later checks. A command that exits `124` on its own is recorded as a nonzero exit.

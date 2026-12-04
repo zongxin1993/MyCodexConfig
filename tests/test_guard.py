@@ -515,6 +515,147 @@ class GuardTests(unittest.TestCase):
         self.assertIn('timed out', self.review('code').get('systemMessage', ''))
         self.assertIn('timed out', self.stop_without_recovery())
 
+    def test_mixed_manifest_runs_each_approved_command_with_its_timeout(self):
+        self.prepare()
+        commands = [[sys.executable, '-c', f'print({number})'] for number in range(3)]
+        self.set_checks({'argv': commands[0], 'timeout_seconds': 600}, commands[1],
+                        {'argv': commands[2], 'timeout_seconds': 2147483})
+        calls = []
+        run = subprocess.run
+
+        def observe_timeout(argv, **kwargs):
+            if argv in commands:
+                calls.append((argv, kwargs['timeout']))
+            return run(argv, **kwargs)
+
+        with patch.object(g.subprocess, 'run', side_effect=observe_timeout):
+            result = self.action('check')
+        self.assertEqual(calls, list(zip(commands, [600, 120, 2147483])))
+        self.assertEqual(result['test']['exit_code'], 0)
+        logs = [g.load(entry['file']) for entry in result['test']['logs']]
+        self.assertEqual([log['argv'] for log in logs], commands)
+        self.assertEqual([log['output'] for log in logs], ['0\n', '1\n', '2\n'])
+        self.assertTrue(all(log['timed_out'] is False for log in logs))
+        self.review('code')
+        self.assertIn('VERIFIED', self.event('Stop')['systemMessage'])
+
+    def test_configured_timeout_preserves_partial_log_and_stops_later_checks(self):
+        self.prepare()
+        command = [sys.executable, '-c', 'import time; print("check started", flush=True); time.sleep(5)']
+        later = [sys.executable, '-c', 'from pathlib import Path; Path("later-ran").touch()']
+        self.set_checks({'argv': command, 'timeout_seconds': 1}, later)
+        result = self.action('check')
+        test = result['test']
+        self.assertEqual(test['exit_code'], 124)
+        self.assertEqual(len(test['logs']), 1)
+        self.assertFalse((self.wt / 'later-ran').exists())
+        log = g.load(test['logs'][0]['file'])
+        self.assertIs(log['timed_out'], True)
+        self.assertEqual(log['argv'], command)
+        self.assertIn('check started', log['output'])
+        self.assertIn('check 1 timed out (exit code 124)', self.blocked_stop())
+
+    def test_invalid_timeouts_are_rejected_when_recording_the_plan(self):
+        self.prepare()
+        old_plan = self.state()['plan']
+        checks_file = Path(old_plan['checks_file'])
+        argv = [sys.executable, '-V']
+        invalid_entries = [
+            *({'argv': argv, 'timeout_seconds': value}
+              for value in (0, -1, 1.5, 120.0, '600', True, False, None, 2147484)),
+            {'argv': argv},
+            {'timeout_seconds': 600},
+            {'argv': argv, 'timeout_seconds': 600, 'extra': 1},
+            {'argv': [], 'timeout_seconds': 600},
+        ]
+        for invalid in invalid_entries:
+            with self.subTest(entry=invalid):
+                checks_file.write_text(json.dumps([argv, invalid]))
+                with self.assertRaisesRegex(ValueError, r'check 2\b'):
+                    self.action('plan')
+                self.assertEqual(self.state()['plan'], old_plan)
+
+    def test_timeout_only_edit_invalidates_approval_and_review_evidence(self):
+        self.prepare()
+        command = [sys.executable, '-V']
+        self.set_checks({'argv': command, 'timeout_seconds': 120})
+        source = self.action('check')['source']
+        self.review('code')
+        self.assertIn('VERIFIED', self.event('Stop')['systemMessage'])
+        old_plan = self.state()['plan']
+        checks_file = Path(old_plan['checks_file'])
+        checks_file.write_text(json.dumps([{'argv': command, 'timeout_seconds': 600}]))
+        status = self.action('status')
+        self.assertEqual(status['source'], source)
+        self.assertTrue(any('manifest changed' in reason for reason in status['missing']))
+        with self.assertRaisesRegex(ValueError, 'manifest changed'):
+            self.action('check')
+
+        new_hash = self.action('plan')['plan_hash']
+        self.assertNotEqual(new_hash, old_plan['hash'])
+        self.event('UserPromptSubmit', prompt='approve plan ' + old_plan['hash'])
+        with self.assertRaisesRegex(ValueError, 'direct user approval'):
+            self.action('check')
+        self.event('UserPromptSubmit', prompt='approve plan ' + new_hash)
+        with self.assertRaisesRegex(ValueError, 'independent plan review'):
+            self.action('check')
+        self.review('plan')
+        result = self.action('check')
+        self.assertEqual(result['test']['exit_code'], 0)
+        self.assertIn('obtain independent code review on current source', result['missing'])
+        self.review('code')
+        self.assertIn('VERIFIED', self.event('Stop')['systemMessage'])
+
+    def test_timeout_only_change_during_execution_cannot_pass(self):
+        self.prepare()
+        command = [sys.executable, '-V']
+        self.set_checks({'argv': command, 'timeout_seconds': 120})
+        checks_file = Path(self.state()['plan']['checks_file'])
+        run = subprocess.run
+
+        def edit_timeout_during_check(argv, **kwargs):
+            result = run(argv, **kwargs)
+            if argv == command:
+                checks_file.write_text(json.dumps([{'argv': command, 'timeout_seconds': 600}]))
+            return result
+
+        with patch.object(g.subprocess, 'run', side_effect=edit_timeout_during_check):
+            with self.assertRaisesRegex(ValueError, 'Plan or source changed'):
+                self.action('check')
+        self.assertEqual(self.state()['test']['status'], 'error')
+        self.assertIn('manifest changed', self.stop_without_recovery())
+
+    def test_legacy_check_manifest_preserves_plan_hash_and_valid_evidence(self):
+        self.prepare()
+        plan = self.state()['plan']
+        plan_body = Path(plan['file']).read_text()
+        checks = json.loads(Path(plan['checks_file']).read_text())
+        old_format_bytes = json.dumps({'checks': checks, 'text': plan_body},
+                                      sort_keys=True, ensure_ascii=False).encode('utf-8')
+        self.assertEqual(plan['hash'], hashlib.sha256(old_format_bytes).hexdigest())
+
+        result = self.action('check')
+        self.assertEqual(result['test']['exit_code'], 0)
+        self.review('code')
+        self.assertIn('VERIFIED', self.event('Stop')['systemMessage'])
+
+        # Re-create a receipt written before the versioned run fields existed.
+        with g.Store(self.states, self.session).locked() as state:
+            test = state['test']
+            test.pop('log_version')
+            test.pop('command_count')
+            descriptor = test['logs'][0]
+            path = Path(descriptor['file'])
+            log = json.loads(path.read_bytes())
+            for field in ('run', 'index', 'timed_out'):
+                log.pop(field)
+            raw = json.dumps(log).encode('utf-8')
+            path.write_bytes(raw)
+            descriptor['hash'] = hashlib.sha256(raw).hexdigest()
+        self.assertIn('obtain independent code review on current source', self.action('status')['missing'])
+        self.review('code')
+        self.assertIn('VERIFIED', self.event('Stop')['systemMessage'])
+
     def test_nonzero_exit_and_legacy_124_have_accurate_status(self):
         self.prepare()
         for code in (7, 124):
