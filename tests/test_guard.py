@@ -1,5 +1,9 @@
 """Protocol fixtures are not native Codex event/approval proof."""
 import argparse
+import builtins
+from contextlib import ExitStack, redirect_stdout
+import fcntl
+import io
 import hashlib
 import json
 import os
@@ -1053,6 +1057,153 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(g.read_only_command('cat code.py > code.py'))
         self.assertFalse(g.read_only_command('python3 -c "print(1)"'))
         self.assertFalse(g.read_only_command('rg --pre malicious x .'))
+
+    def test_literal_multiline_inspection(self):
+        def pre(command):
+            return self.event('PreToolUse', tool_name='functions.exec_command', tool_input={'cmd': command})
+
+        reads = "git ls-tree --format='%(path)' HEAD\ngit remote -v\nsed -n '1,5p' 'path with `literal` and e.txt'"
+        self.assertEqual(pre(reads), {})
+        for command in ('rg -n TODO *.py', 'ls foo*', 'git status # inspect checkout',
+                        'ls foo{1,2}.txt', 'cat ~/fixture.txt', 'sed -n 1p -- *.txt'):
+            with self.subTest(command=command):
+                self.assertEqual(pre(command), {})
+        for command in ('cat code.py\ntouch other.py', "sed -n '1,5w other.py' code.py",
+                        'cat "$(pwd)"', 'git ls-tree HEAD > other.py', 'sed -n 1p *',
+                        'git status # inspect checkout\ntouch other.py',
+                        r'cat code.py\ #filename; touch other.py'):
+            with self.subTest(command=command):
+                self.assertEqual(pre(command)['hookSpecificOutput']['permissionDecision'], 'deny')
+
+    def test_status_never_takes_state_lock(self):
+        store = g.Store(self.states, self.session)
+        command = f'{sys.executable} {Path(g.__file__)} status --state-dir {self.states} --session {self.session}'
+        before = (store.path.read_bytes(), store.path.stat().st_ino, set(self.states.iterdir()))
+        open_file = os.open
+
+        def in_state(path):
+            return isinstance(path, (str, os.PathLike)) and Path(path).absolute().is_relative_to(self.states)
+
+        def reject_write_flags(path, flags, *args, **kwargs):
+            if in_state(path):
+                self.assertFalse(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC), path)
+            return open_file(path, flags, *args, **kwargs)
+
+        def observe_open(operation):
+            def checked(path, mode='r', *args, **kwargs):
+                if in_state(path):
+                    self.assertFalse(any(flag in mode for flag in 'wax+'), (path, mode))
+                return operation(path, mode, *args, **kwargs)
+            return checked
+
+        def observe_mutation(name, count):
+            operation = getattr(os, name)
+
+            def checked(*args, **kwargs):
+                self.assertFalse(any(in_state(path) for path in args[:count]), (name, args))
+                return operation(*args, **kwargs)
+            return checked
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(os, 'open', side_effect=reject_write_flags))
+            stack.enter_context(patch.object(fcntl, 'flock', side_effect=AssertionError('status requested a lock')))
+            for module in (builtins, io):
+                stack.enter_context(patch.object(module, 'open', side_effect=observe_open(module.open)))
+            for name in ('mkdir', 'unlink', 'remove', 'rmdir', 'replace', 'rename'):
+                stack.enter_context(patch.object(os, name, side_effect=observe_mutation(
+                    name, 2 if name in ('replace', 'rename') else 1)))
+            self.assertEqual(self.event('PreToolUse', tool_name='Bash', tool_input={'command': command}), {})
+            self.assertEqual(self.action('status')['phase'], 'planning')
+            self.assertEqual(self.event('PostToolUse', tool_name='Bash', tool_input={'command': command}), {})
+        self.assertEqual((store.path.read_bytes(), store.path.stat().st_ino, set(self.states.iterdir())), before)
+
+    def test_status_selects_one_complete_snapshot_while_writer_publishes(self):
+        store = g.Store(self.states, self.session)
+        old = self.state()
+        new = dict(old, phase='blocked', attempts=2)
+        choices = {(old['phase'], old['attempts']), (new['phase'], new['attempts'])}
+        start = threading.Barrier(2)
+        errors = []
+
+        def publish():
+            try:
+                start.wait(timeout=3)
+                for index in range(24):
+                    g.atomic(store.path, new if index % 2 == 0 else old)
+            except BaseException as exc:
+                errors.append(exc)
+
+        writer = threading.Thread(target=publish)
+        writer.start()
+        try:
+            start.wait(timeout=3)
+            for _ in range(24):
+                result = self.action('status')
+                self.assertIn((result['phase'], result['attempts']), choices)
+        finally:
+            writer.join(timeout=5)
+        self.assertFalse(writer.is_alive())
+        self.assertEqual(errors, [])
+
+    def test_status_subprocess_can_read_while_writer_holds_exclusive_lock(self):
+        store = g.Store(self.states, self.session)
+        lock_path = store.path.with_suffix('.lock')
+        status = [sys.executable, str(Path(g.__file__)), 'status', '--state-dir', str(self.states),
+                  '--session', self.session]
+        hook = [sys.executable, str(Path(g.__file__)), 'hook', '--state-dir', str(self.states)]
+        with store.locked() as state:
+            state['phase'] = 'blocked'
+        with lock_path.open('r+') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for event in ('PreToolUse', 'PostToolUse'):
+                payload = {'session_id': self.session, 'cwd': str(self.wt), 'hook_event_name': event,
+                           'tool_name': 'Bash', 'tool_input': {'command': g.shlex.join(status)}}
+                result = subprocess.run(hook, input=json.dumps(payload), capture_output=True, text=True, timeout=15)
+                self.assertEqual((result.returncode, json.loads(result.stdout)), (0, {}))
+            result = subprocess.run(status, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            response = json.loads(result.stdout)
+            self.assertEqual(response['phase'], 'blocked')
+            self.assertIn('direct user approval', ';'.join(response['missing']))
+        lock_path.unlink()
+        store.path.write_text('{')
+        result = subprocess.run(status, capture_output=True, text=True, timeout=2)
+        self.assertEqual((result.returncode, json.loads(result.stdout)['error']), (2, 'state_invalid'))
+        store.path.unlink()
+        result = subprocess.run(status, capture_output=True, text=True, timeout=2)
+        self.assertEqual((result.returncode, json.loads(result.stdout)['error']), (2, 'state_missing'))
+        self.assertFalse(lock_path.exists())
+
+    def test_unreadable_status_reaches_cli_and_reports_stable_error(self):
+        argv = [str(Path(g.__file__)), 'status', '--state-dir', str(self.states), '--session', self.session]
+        output = io.StringIO()
+        with (patch.object(sys, 'argv', argv), redirect_stdout(output),
+              patch.object(g, 'load', side_effect=PermissionError('fixture denies state read'))):
+            self.assertEqual(g.main(), 2)
+        self.assertEqual(json.loads(output.getvalue())['error'], 'state_unreadable')
+
+    def test_only_matching_standalone_status_bypasses_hook_write_lock(self):
+        argv = [sys.executable, str(Path(g.__file__)), 'status', '--session', self.session,
+                '--state-dir', str(self.states)]
+        exact = g.shlex.join(argv)
+        examples = (exact + '; pwd', exact + '\npwd',
+                    g.shlex.join(argv[:4] + ['another-session'] + argv[5:]),
+                    g.shlex.join(argv[:-1] + [str(self.base / 'other-state')]))
+        with patch.object(g.Store, 'locked', side_effect=ValueError('normal writer path')):
+            for name in ('PreToolUse', 'PostToolUse'):
+                with self.subTest(name=name):
+                    self.assertEqual(self.event(name, tool_name='functions.exec_command', tool_input={'cmd': exact}), {})
+                    self.assertEqual(self.event(name, tool_name='Bash', tool_input={'command': exact}), {})
+                    self.assertEqual(self.event(name, tool_name='exec_command', tool_input={'cmd': exact, 'command': exact}), {})
+                    for command in examples:
+                        with self.subTest(command=command), self.assertRaisesRegex(ValueError, 'normal writer path'):
+                            self.event(name, tool_name='functions.exec_command', tool_input={'cmd': command})
+                    for payload in ({'cmd': 'touch output', 'command': exact}, {'command': 'touch output', 'cmd': exact}):
+                        with self.assertRaisesRegex(ValueError, 'normal writer path'):
+                            self.event(name, tool_name='functions.exec_command', tool_input=payload)
+        result = self.event('PreToolUse', tool_name='functions.exec_command',
+                            tool_input={'command': 'git status', 'cmd': 'touch output'})
+        self.assertEqual(result['hookSpecificOutput']['permissionDecision'], 'deny')
 
     def test_primary_git_reads_allow_plain_diff_and_show_but_deny_output_options(self):
         for command in ('git diff', 'git show HEAD', 'git diff --no-ext-diff --no-textconv'):

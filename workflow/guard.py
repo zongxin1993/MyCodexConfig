@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -17,6 +18,7 @@ import time
 
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from workflow.shellreads import commands, sed_print
 from workflow.snapshot import snapshot
 
 VERSION = 1
@@ -33,6 +35,7 @@ PAUSE = re.compile(r'^(?:停止|暂停|取消|stop|pause|cancel)(?:\b|任务|开
 APPROVE = re.compile(r'(?:批准计划|approve plan) ([0-9a-f]{64})')
 RESUME = re.compile(r'^(?:恢复(?:任务|开发|执行|工作)?|继续(?:任务|开发|执行|工作)?|resume(?: task| development| work)?)[。.!]?$')
 SPAWN_TOOLS = ('spawn_agent', 'Agent', 'functions.spawn_agent', 'collaborationspawn_agent')
+SHELL_TOOLS = ('Bash', 'exec_command', 'functions.exec_command')
 MCP_TOOL = 'mcp__quality__quality_info'
 WORKFLOW_SKILL = Path('skills/codex-workflow/SKILL.md')
 RECEIPT_KEYS = {'kind', 'subject', 'verdict', 'findings', 'closed', 'request'}
@@ -125,8 +128,18 @@ class Store:
         if not isinstance(session, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,160}', session):
             raise ValueError('Invalid actual session ID')
         self.directory = safe(directory)
+        self.session = session
         self.key = hashlib.sha256(session.encode()).hexdigest()
         self.path = self.directory / (self.key + '.json')
+
+    def read(self):
+        state = load(self.path)
+        if (not isinstance(state, dict) or state.get('version') != VERSION
+                or state.get('session') != self.session or type(state.get('active')) is not bool
+                or not isinstance(state.get('phase'), str) or type(state.get('attempts')) is not int
+                or not isinstance(state.get('reviews'), list)):
+            raise ValueError('Invalid guard state snapshot')
+        return state
 
     def check_log(self, run, index):
         if not isinstance(run, str) or not re.fullmatch(r'[0-9a-f]{32}', run):
@@ -398,19 +411,17 @@ def base_context(state, directory):
             + shlex.quote(str(directory)) + ' --session ' + state['session'] + '; phase: ' + state.get('phase', 'idle'))
 
 
+def guard_python(executable):
+    if not re.fullmatch(r'python(?:3(?:\.\d+)?)?', Path(executable).name):
+        return False
+    path = shutil.which(executable)
+    return path is not None and Path(path).resolve() == Path(sys.executable).resolve()
+
+
 def read_only_command(command):
     # A conservative convenience classifier, not arbitrary shell semantic analysis.
-    if not isinstance(command, str) or len(command) > 24000: return False
-    try:
-        lex = shlex.shlex(command, posix=True, punctuation_chars=';&|<>()')
-        lex.whitespace_split = True; tokens = list(lex)
-    except ValueError: return False
-    if not tokens: return True
-    if any(t in ('>', '>>', '<', '<<', '<<<', '&', '(', ')') or '$(' in t or '`' in t for t in tokens): return False
-    segments = []; part = []
-    for token in tokens + [';']:
-        if token in (';', '&&', '||', '|'): segments.append(part); part = []
-        else: part.append(token)
+    segments = commands(command)
+    if segments is None: return False
     for part in segments:
         if not part: continue
         if part[:2] == ['rtk', 'bypass']: part = part[2:]
@@ -418,13 +429,14 @@ def read_only_command(command):
         cmd = Path(part[0]).name
         if cmd in ('pwd', 'cat', 'head', 'tail', 'ls', 'wc', 'stat', 'which'): continue
         if cmd == 'rg' and not any(t.startswith('--pre') for t in part): continue
-        if cmd == 'sed' and not any(t.startswith(('-i', '--in-place')) or 'e' in t or 'w' in t for t in part[1:]): continue
+        if cmd == 'sed' and sed_print(part[1:]): continue
         if cmd == 'git':
             args = part[1:]
             if args[:1] == ['-C']: args = args[2:]
             if any(arg.partition('=')[0] in ('--output', '--ext-diff', '--textconv') for arg in args[1:]):
                 return False
-            if args and args[0] in ('status', 'diff', 'log', 'show', 'rev-parse', 'rev-list', 'ls-files'): continue
+            if args and args[0] in ('status', 'diff', 'log', 'show', 'rev-parse', 'rev-list', 'ls-files', 'ls-tree'): continue
+            if args in (['remote', '-v'], ['remote', '--verbose']): continue
             if args[:2] == ['worktree', 'list']: continue
             if args[:2] == ['worktree', 'add'] and not any(x.startswith('--') and x not in ('--detach',) for x in args[2:]): continue
         # Own helper performs its own validation; do not bless arbitrary Python.
@@ -432,6 +444,30 @@ def read_only_command(command):
             if any(x in part[2:] for x in ('status', 'plan', 'bind', 'check', 'mcp-missing', 'review-request')): continue
         return False
     return True
+
+
+def shell_command(tool_input):
+    if not isinstance(tool_input, dict):
+        return None
+    if 'command' in tool_input and 'cmd' in tool_input and tool_input['command'] != tool_input['cmd']:
+        return None
+    return tool_input.get('command', tool_input.get('cmd'))
+
+
+def status_query(event, store):
+    if event.get('tool_name') not in SHELL_TOOLS:
+        return False
+    parts = commands(shell_command(event.get('tool_input')), compound=False)
+    if not parts or len(parts) != 1:
+        return False
+    argv = parts[0]
+    if len(argv) != 7 or argv[2] != 'status' or not guard_python(argv[0]):
+        return False
+    helper = Path(argv[1])
+    if not helper.is_absolute() or helper.resolve() != Path(__file__).resolve():
+        return False
+    options = dict(zip(argv[3::2], argv[4::2]))
+    return options == {'--state-dir': str(store.directory), '--session': store.session}
 
 
 def patch_paths(command):
@@ -657,6 +693,8 @@ def hook(event, directory):
     name = event.get('hook_event_name')
     session = event.get('session_id')
     store = Store(directory, session)
+    if name in ('PreToolUse', 'PostToolUse') and status_query(event, store):
+        return {}
     if name == 'SessionStart' and not store.path.exists() and event.get('source') == 'startup':
         try: fact = identity(event['cwd'])
         except (ValueError, OSError, subprocess.SubprocessError): return {}
@@ -708,7 +746,6 @@ def hook(event, directory):
             inp = event.get('tool_input', {})
             if isinstance(inp, str): inp = {'patch': inp}
             if not isinstance(inp, dict): return deny('Malformed tool input')
-            command = inp.get('command', inp.get('cmd', ''))
             if tool in SPAWN_TOOLS:
                 request = state.get('review_request')
                 tool_id = event.get('tool_use_id')
@@ -719,7 +756,7 @@ def hook(event, directory):
                         and inp.get('task_name') == request['task_name'] and inp.get('fork_turns') == 'none'):
                     launches[tool_id] = {'turn': turn, 'request': state.pop('review_request')}
                 return {}
-            if tool in ('Bash', 'exec_command', 'functions.exec_command') and read_only_command(command): return {}
+            if tool in SHELL_TOOLS and read_only_command(shell_command(inp)): return {}
             effective = inp.get('workdir', inp.get('cwd', event['cwd']))
             paths = None
             if tool in ('apply_patch', 'Edit', 'Write'):
@@ -786,10 +823,12 @@ def hook(event, directory):
 
 def cli(args):
     store = Store(args.state_dir, args.session)
+    if args.action == 'status':
+        return status(store.read(), store)
     if not store.path.exists(): raise ValueError('No startup receipt for this session')
     if args.action == 'check': return run_checks(store)
     with store.locked() as state:
-        if args.action != 'status' and (not state['active'] or state.get('paused')):
+        if not state['active'] or state.get('paused'):
             raise ValueError('No active, unpaused development task from a user prompt')
         if args.action == 'plan':
             root = valid_root(state, args.root)['root']
@@ -922,11 +961,18 @@ def main():
             event = decode_json(raw); result = hook(event, args.state_dir)
         else: result = cli(args)
         print(json.dumps(result, ensure_ascii=False)); return 0
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
+        if isinstance(exc, AttributeError) and args.action != 'status':
+            raise
         if args.action == 'hook':
             result = deny('Guard unavailable: ' + str(exc)) if event.get('hook_event_name') == 'PreToolUse' else {'systemMessage': 'MyCodexConfig guard unavailable; acceptance BLOCKED: ' + str(exc)}
             print(json.dumps(result, ensure_ascii=False)); return 0
-        print(json.dumps({'status': 'BLOCKED', 'reason': str(exc)}, ensure_ascii=False)); return 2
+        result = {'status': 'BLOCKED', 'reason': str(exc)}
+        if args.action == 'status':
+            if isinstance(exc, FileNotFoundError): result['error'] = 'state_missing'
+            elif isinstance(exc, OSError): result['error'] = 'state_unreadable'
+            else: result['error'] = 'state_invalid'
+        print(json.dumps(result, ensure_ascii=False)); return 2
 
 
 if __name__ == '__main__': raise SystemExit(main())
