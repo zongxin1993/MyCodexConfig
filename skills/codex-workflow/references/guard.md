@@ -26,6 +26,8 @@ MYCODEX_REVIEW {"request":"<nonce>","kind":"plan|code","subject":"<current diges
 
 Findings and closures refer to concrete issues explained above that line. In a `BLOCKED` code re-review, list remaining issues in `findings` and any previously open issues independently verified as fixed in `closed`. The lists must be disjoint. Closing code findings requires the same successful check evidence bound to the review request. The task still requires a current `PASS` code review and no open findings to reach `VERIFIED`. A `BLOCKED` plan review records open findings only. Older receipts without recorded closures still need a re-review to close their findings.
 
+Re-recording the plan for the same task preserves its open findings. To start a different task in the same session, begin a direct prompt with `新任务：` or `New task:` and describe the new task. The guard also accepts `新需求：` and `另一个任务：`. On a task switch, it archives the previous task's receipts in `review-archive` under the state directory and requires fresh approval, checks and independent reviews. If archiving fails, the previous task remains active. Existing sessions use the same rules and archive their current receipts on the next task switch.
+
 A self-review is insufficient. Native hooks only cover supported host tool paths; arbitrary shell programs, excluded snapshot inputs and host errors require separate scrutiny. Do not describe this as an operating-system security boundary.
 
 ## Check manifest

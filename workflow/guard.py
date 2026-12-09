@@ -31,6 +31,7 @@ MAX_CHECK_TIMEOUT_SECONDS = 2_147_483
 REVIEW_PREFIX = 'MYCODEX_REVIEW '
 DEV = re.compile(r'implement|fix|refactor|develop|add .*(?:function|feature|test)|实现|开发|修复|重构|增加.*(?:功能|测试)|按.*方案.*实施', re.I)
 READONLY = re.compile(r'^(?:只读|先只|评估|调研|解释|翻译|translate|explain|read.only|review only)', re.I)
+NEW_TASK = re.compile(r'^\s*(?:新任务|新需求|另一个任务|new task)\s*[:：]\s*\S', re.I)
 PAUSE = re.compile(r'^(?:停止|暂停|取消|stop|pause|cancel)(?:\b|任务|开发|执行|一下|工作|$)', re.I)
 APPROVE = re.compile(r'(?:批准计划|approve plan) ([0-9a-f]{64})')
 RESUME = re.compile(r'^(?:恢复(?:任务|开发|执行|工作)?|继续(?:任务|开发|执行|工作)?|resume(?: task| development| work)?)[。.!]?$')
@@ -145,6 +146,13 @@ class Store:
         if not isinstance(run, str) or not re.fullmatch(r'[0-9a-f]{32}', run):
             raise ValueError('Invalid check run ID')
         return self.directory / 'logs' / f'{self.key}-{run}-{index}.json'
+
+    def archive_reviews(self, reviews):
+        if not reviews:
+            return
+        archive = {'session': self.session, 'reviews': reviews}
+        path = self.directory / 'review-archive' / f'{self.key}-{digest(archive)}.json'
+        atomic(path, archive)
 
     @contextmanager
     def locked(self, *, wait_for_release=False):
@@ -725,13 +733,15 @@ def hook(event, directory):
                 state['phase'] = 'planning'
             if resume:
                 reset_recovery(state)
-            if DEV.search(prompt) and not state['turn_readonly'] and (state['phase'] == 'verified' or re.search(r'新需求|另一个任务|new task', prompt, re.I)):
+            development = DEV.search(prompt) and not state['turn_readonly']
+            if NEW_TASK.match(prompt) or (development and state['phase'] == 'verified'):
+                store.archive_reviews(state['reviews'])
                 reset_recovery(state)
                 for key in ('plan', 'approved', 'approval_basis', 'test', 'review_request', 'review_identity_unavailable'):
                     state.pop(key, None)
                 state.update(reviews=[], agents={}, launches={}, review_starts={}, review_stops={},
                              phase='planning', active=True)
-            if not state['active'] and DEV.search(prompt) and not READONLY.search(prompt):
+            elif not state['active'] and development:
                 state.update(active=True, phase='planning')
             approval = APPROVE.fullmatch(prompt.strip().lower())
             if state['active'] and approval and plan_current(state) and approval[1] == state['plan']['hash']:

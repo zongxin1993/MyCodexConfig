@@ -347,6 +347,97 @@ class GuardTests(unittest.TestCase):
         self.prepare(); self.action('check'); self.review('code', 'BLOCKED', ['F-1']); self.review('code', agent='other')
         self.assertIn('F-1', ';'.join(self.action('status')['missing']))
 
+    def test_revised_plan_preserves_open_findings_in_the_same_task(self):
+        self.prepare()
+        self.action('check')
+        self.review('code', 'BLOCKED', ['CODE-OLD'])
+        self.review('plan', 'BLOCKED', ['PLAN-OLD'])
+
+        previous_hash = self.state()['plan']['hash']
+        (self.wt / '.quality/plan.md').write_text('Revised requirements for the same task')
+        self.action('plan')
+        current_hash = self.state()['plan']['hash']
+        self.assertNotEqual(current_hash, previous_hash)
+        self.event('UserPromptSubmit', prompt='approve plan ' + current_hash)
+        self.review('plan')
+        with self.assertRaisesRegex(ValueError, 'PLAN-OLD'):
+            self.action('check')
+
+        self.review('plan', closed=['PLAN-OLD'])
+        self.assertEqual(self.action('check')['test']['exit_code'], 0)
+        self.review('code')
+        self.assertIn('CODE-OLD', self.blocked_stop())
+        self.review('code', closed=['CODE-OLD'])
+        self.assertIn('VERIFIED', self.event('Stop')['systemMessage'])
+
+    def test_explicit_new_task_archives_full_history_and_ignores_late_review(self):
+        self.prepare()
+        self.action('check')
+        self.review('code', 'BLOCKED', ['CODE-OLD'])
+        self.review('plan', 'BLOCKED', ['PLAN-OLD'])
+        store = g.Store(self.states, self.session)
+        with store.locked() as state:
+            old_review = state['reviews'][-1]
+            # Fill the remaining quota without running 97 redundant review dispatches.
+            state['reviews'].extend(dict(old_review, request=f'{n:032x}') for n in range(97))
+        previous = self.state()
+        self.assertEqual(len(previous['reviews']), 100)
+
+        late_receipt = {}
+        event = self.event
+
+        def hold_receipt(name, **kwargs):
+            if name == 'SubagentStop':
+                late_receipt.update(kwargs)
+                return {}
+            return event(name, **kwargs)
+
+        with patch.object(self, 'event', side_effect=hold_receipt):
+            self.review('plan', 'BLOCKED', ['LATE-PLAN'], agent='old-reviewer')
+        self.assertIn('old-reviewer', self.state()['agents'])
+
+        self.event('UserPromptSubmit', prompt='新任务：核对历史回放', turn_id='new-task-turn')
+        pending = self.action('status')
+        self.assertIsNone(pending['plan_hash'])
+        self.assertIsNone(pending['test'])
+        self.assertNotIn('OLD', ';'.join(pending['missing']))
+        archive, = (self.states / 'review-archive').glob(store.key + '-*.json')
+        self.assertEqual(json.loads(archive.read_text())['reviews'], previous['reviews'])
+
+        self.action('plan')
+        current_hash = self.state()['plan']['hash']
+        self.assertEqual(current_hash, previous['plan']['hash'])
+        self.assertIn('direct user approval', ';'.join(self.action('status')['missing']))
+        self.event('UserPromptSubmit', prompt='approve plan ' + current_hash)
+        self.event('SubagentStop', **late_receipt)
+        self.assertEqual(self.review('plan'), {})
+        self.assertEqual(self.action('check')['test']['exit_code'], 0)
+        self.assertEqual(self.review('code'), {})
+        self.assertIn('VERIFIED', self.event('Stop')['systemMessage'])
+
+    def test_mentioning_new_task_does_not_reset_active_findings(self):
+        self.prepare()
+        self.action('check')
+        self.review('code', 'BLOCKED', ['CODE-OLD'])
+        self.event('UserPromptSubmit', prompt='Fix the review issue without starting a new task: keep this plan')
+        pending = self.action('status')
+        self.assertIsNotNone(pending['plan_hash'])
+        self.assertIn('CODE-OLD', ';'.join(pending['missing']))
+
+    def test_failed_task_archive_preserves_active_reviews(self):
+        self.prepare()
+        self.review('plan', 'BLOCKED', ['PLAN-OLD'])
+        previous = self.state()
+        archive = self.states / 'review-archive'
+        archive.write_text('A file prevents creating the archive directory')
+
+        with self.assertRaises(OSError):
+            self.event('UserPromptSubmit', prompt='New task: implement the follow-up')
+        self.assertEqual(self.state(), previous)
+        archive.unlink()
+        self.event('UserPromptSubmit', prompt='New task: implement the follow-up')
+        self.assertIsNone(self.action('status')['plan_hash'])
+
     def test_blocked_rereview_records_partial_closure_and_stays_blocked(self):
         self.prepare()
         self.action('check')
