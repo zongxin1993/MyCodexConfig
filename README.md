@@ -63,6 +63,18 @@ python3 install.py
 
 安装器会先备份，再安装技能和独立运行目录，更新本包管理的配置部分。你的模型、provider、登录信息和已有 hooks 会保留。重复安装无变化时返回 `UNCHANGED`。
 
+macOS 上，`install.py` 会在配置安装后补齐 Rust 开发环境。也可以单独运行：
+
+```sh
+python3 setup_macos_rust.py
+```
+
+脚本复用已有的 Xcode 或 Command Line Tools、rustup 和 cargo-nextest，在现有默认工具链上补齐缺失的 Cargo、rustc、rustfmt、Clippy、rust-analyzer 和 rust-src。只有 rustup 尚未配置默认工具链时才会设为 stable。通过 `rustup toolchain link` 接入的自定义工具链由其提供方管理组件。缺少 cargo-nextest 时会从官方下载安装 0.9 系列的预编译版本。
+
+如果 Apple 弹出 Command Line Tools 安装窗口，完成安装后再运行一次。安装器在 JSON 的 `rust_environment` 中报告补全结果，即使 Codex 配置返回 `UNCHANGED` 也会重试。独立脚本在补全失败或等待 Apple 安装时返回非零退出码。若结果包含 `path_hint`，在当前 shell 执行该命令即可使用 Cargo 目录下的工具。
+
+可以用 `python3 install.py --without-rust` 只安装 Codex 配置。其他平台沿用原来的安装流程。
+
 默认配置的 Context7 需要单独授权：
 
 ```sh

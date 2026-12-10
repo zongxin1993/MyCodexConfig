@@ -219,7 +219,7 @@ class InstallerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             home = self.home(td)
             hook_file = home / '.codex/hooks.json'
-            command = [sys.executable, str(ROOT / 'install.py'), '--home', str(home)]
+            command = [sys.executable, str(ROOT / 'install.py'), '--home', str(home), '--without-rust']
             baseline = hook_file.read_bytes()
             subprocess.check_call(command, stdout=subprocess.DEVNULL)
             self.assertEqual(hook_file.read_bytes(), baseline)

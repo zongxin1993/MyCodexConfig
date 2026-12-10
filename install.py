@@ -12,6 +12,8 @@ import shutil
 import sys
 import tempfile
 import uuid
+from setup_macos_rust import setup_macos_rust
+
 try:
     import tomllib
 except ImportError:
@@ -349,6 +351,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--home', type=Path, default=Path.home())
     parser.add_argument('--without-context7', action='store_true')
+    parser.add_argument('--without-rust', action='store_true', help='Skip macOS Rust environment setup')
     parser.add_argument('--rollback', type=Path)
     hooks = parser.add_mutually_exclusive_group()
     hooks.add_argument('--workflow-hooks', action='store_true', help='Enable the MyCodexConfig workflow guard hooks')
@@ -360,6 +363,8 @@ def main():
     try:
         result = rollback(args.home, args.rollback) if args.rollback else install(
             args.home, not args.without_context7, args.ast_grep, workflow_hooks=args.workflow_hooks)
+        if sys.platform == 'darwin' and not args.rollback and not args.without_rust:
+            result['rust_environment'] = setup_macos_rust()
         print(json.dumps(result, ensure_ascii=False, indent=2)); return 0
     except (OSError, ValueError) as exc:
         print(json.dumps({'status': 'BLOCKED', 'reason': str(exc)}, ensure_ascii=False)); return 1
