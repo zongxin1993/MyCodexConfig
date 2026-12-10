@@ -1,0 +1,4 @@
+[
+  ["git", "diff", "--check", "HEAD"],
+  {"argv": ["python3", "-B", "-m", "unittest", "discover", "-s", "tests", "-p", "test_guard.py", "-v"], "timeout_seconds": 600}
+]

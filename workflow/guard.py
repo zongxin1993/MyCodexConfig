@@ -29,7 +29,24 @@ DEFAULT_CHECK_TIMEOUT_SECONDS = 120
 # POSIX subprocess may use poll(), whose signed 32-bit timeout is in milliseconds.
 MAX_CHECK_TIMEOUT_SECONDS = 2_147_483
 REVIEW_PREFIX = 'MYCODEX_REVIEW '
-DEV = re.compile(r'implement|fix|refactor|develop|add .*(?:function|feature|test)|实现|开发|修复|重构|增加.*(?:功能|测试)|按.*方案.*实施', re.I)
+RECOVERY_MARKER = '[MyCodexConfig recovery]'
+RECOVERY_HEADER = RECOVERY_MARKER + ' Missing: '
+RECOVERY_FOOTER = '. Complete available steps; do not invent evidence.'
+ADD_TARGET = r'(?:functions?|functionality|features?|tests?|testing)'
+DEV = re.compile(
+    r'(?<![a-z0-9_-])(?:'
+    r'(?:re-?)?(?:implement|refactor|develop)(?:s|ed|ing)?|fix(?:es|ed|ing)?'
+    r'|add[ \t]+(?:'
+    rf'.*(?<![a-z0-9_-]){ADD_TARGET}'
+    # Accept compounds as the thing to add, such as "add a feature-flag".
+    # A lowercase letter distinguishes these terms from IDs such as TEST-CASE.
+    r'|(?:(?:an?|the|some|new|more|automated)[ \t]+)*'
+    rf'(?=[a-z0-9-]*(?-i:[a-z]))(?:[a-z0-9]+-)*{ADD_TARGET}(?:-[a-z0-9]+)*'
+    r')'
+    r')(?![a-z0-9_-])'
+    r'|实现|开发|修复|重构|增加.*(?:功能|测试)|按.*方案.*实施',
+    re.I,
+)
 READONLY = re.compile(r'^(?:只读|先只|评估|调研|解释|翻译|translate|explain|read.only|review only)', re.I)
 NEW_TASK = re.compile(r'^\s*(?:新任务|新需求|另一个任务|new task)\s*[:：]\s*\S', re.I)
 PAUSE = re.compile(r'^(?:停止|暂停|取消|stop|pause|cancel)(?:\b|任务|开发|执行|一下|工作|$)', re.I)
@@ -681,6 +698,25 @@ def reset_recovery(state):
     state.pop('recovery_pending', None)
 
 
+def development_text(prompt):
+    # A pasted status and recovery message describe another task. Search the user's note.
+    text = prompt.lstrip()
+    if not text.startswith('{'):
+        return prompt
+    try:
+        status, end = json.JSONDecoder().raw_decode(text)
+    except (ValueError, RecursionError):
+        return prompt
+    if (not isinstance(status, dict) or not isinstance(status.get('phase'), str)
+            or not isinstance(status.get('missing'), list)):
+        return prompt
+    recovery = text[end:].lstrip()
+    if not recovery.startswith(RECOVERY_HEADER):
+        return prompt
+    _, footer, note = recovery.partition(RECOVERY_FOOTER)
+    return note.lstrip() if footer else prompt
+
+
 def stop(state, store):
     sid = current_source(state)
     reasons = completion_reasons(state, store, sid)
@@ -705,8 +741,7 @@ def stop(state, store):
         return blocked
     attempted.append(key)
     state['attempts'] += 1
-    return {'decision': 'block', 'reason': '[MyCodexConfig recovery] Missing: ' + details
-            + '. Complete available steps; do not invent evidence.'}
+    return {'decision': 'block', 'reason': RECOVERY_HEADER + details + RECOVERY_FOOTER}
 
 
 def hook(event, directory):
@@ -736,7 +771,7 @@ def hook(event, directory):
                 pause(state)
                 return {}
             # A recovery prompt, including a redelivery, never changes workflow authority or budget.
-            if prompt.startswith('[MyCodexConfig recovery]'): return context(name, base_context(state, directory))
+            if prompt.startswith(RECOVERY_MARKER): return context(name, base_context(state, directory))
             state['turn_readonly'] = bool(READONLY.search(prompt))
             resume = RESUME.fullmatch(prompt.strip().lower())
             if state.get('paused'):
@@ -745,7 +780,8 @@ def hook(event, directory):
                 state['phase'] = 'planning'
             if resume:
                 reset_recovery(state)
-            development = DEV.search(prompt) and not state['turn_readonly']
+            intent = development_text(prompt)
+            development = DEV.search(intent) and not READONLY.search(intent)
             if NEW_TASK.match(prompt) or (development and state['phase'] == 'verified'):
                 store.archive_reviews(state['reviews'])
                 reset_recovery(state)

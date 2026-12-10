@@ -1137,6 +1137,61 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(self.state()['active'])
         self.assertEqual(self.event('Stop'), {})
 
+    def test_development_intent_after_copied_guard_recovery(self):
+        self.prepare()
+        findings = ['FIX', 'INPUT-PREFIX-REVISIONS']
+        self.review('plan', 'BLOCKED', findings)
+        status = json.dumps(self.action('status'))
+        reason = self.event('Stop')['reason']
+        for finding in findings:
+            self.assertIn(finding, status)
+            self.assertIn(finding, reason)
+        receipt = status + reason
+
+        for index, (suffix, expected_phase) in enumerate((
+                ('', 'idle'),
+                (' 最新的配置还是有问题\\', 'idle'),
+                ('\nPlease fix the configuration.', 'planning'),
+                ('\nExplain how to fix the configuration.', 'idle'),
+        )):
+            with self.subTest(suffix=suffix):
+                self.session = f'copied-recovery-{index}'
+                self.event('SessionStart', source='startup')
+                self.event('UserPromptSubmit', prompt=receipt + suffix)
+                self.assertEqual(self.state()['phase'], expected_phase)
+                if expected_phase == 'idle':
+                    self.assertFalse(self.state()['active'])
+                    self.assertEqual(self.event('Stop'), {})
+
+    def test_development_intent_matches_english_words_and_chinese_requests(self):
+        for index, (prompt, expected_phase) in enumerate((
+                ('Status of INPUT-PREFIX-REVISIONS', 'idle'),
+                ('Review the fixture and hotFIX_queue', 'idle'),
+                ('Status of BUILD-FIX-OUTPUT', 'idle'),
+                ('Add details about TEST-CASE', 'idle'),
+                ('Add notes about feature-flag support', 'idle'),
+                ('Add FEATURE-FLAG', 'idle'),
+                ('Fix: guard intent', 'planning'),
+                ('Please fix the guard', 'planning'),
+                ('Implement another feature', 'planning'),
+                ('Reimplement the Guard matcher', 'planning'),
+                ('Please re-implement the Guard matcher', 'planning'),
+                ('We are refactoring the guard', 'planning'),
+                ('Add regression tests', 'planning'),
+                ('Add automated testing for the Guard hook', 'planning'),
+                ('Add unit-test coverage for the Guard hook', 'planning'),
+                ('Add a test-case for the Guard hook', 'planning'),
+                ('Add feature-flag support for the Guard hook', 'planning'),
+                ('Add function-level coverage for the Guard hook', 'planning'),
+                ('请修复 Guard 误判', 'planning'),
+                ('新任务：核对历史回放', 'planning'),
+        )):
+            with self.subTest(prompt=prompt):
+                self.session = f'development-intent-{index}'
+                self.event('SessionStart', source='startup')
+                self.event('UserPromptSubmit', prompt=prompt)
+                self.assertEqual(self.state()['phase'], expected_phase)
+
     def test_new_task_after_verified_invalidates_old_authority(self):
         self.prepare(); self.action('check'); self.review('code'); self.event('Stop')
         self.event('UserPromptSubmit', prompt='Implement another feature')
