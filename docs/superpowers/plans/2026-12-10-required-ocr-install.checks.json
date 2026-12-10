@@ -1,0 +1,7 @@
+[
+  ["git", "diff", "--check", "HEAD"],
+  {
+    "argv": ["/Users/zongxin/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3.12", "-B", "-m", "unittest", "discover", "-s", "tests", "-v"],
+    "timeout_seconds": 600
+  }
+]

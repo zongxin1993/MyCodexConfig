@@ -164,6 +164,7 @@ class RustInstallCliTest(unittest.TestCase):
         with (patch.object(install.sys, "platform", platform),
               patch.object(install.sys, "argv", ["install.py", *args]),
               patch.object(install, "install", return_value={"status": configuration_status}) as config,
+              patch.object(install, "prepare_ocr", return_value=("bin/ocr", b"fixture")),
               patch.object(install, "rollback", return_value={"status": "ROLLED_BACK"}) as rollback,
               patch.object(install, "setup_macos_rust", return_value={"status": "PENDING"}) as setup,
               contextlib.redirect_stdout(output)):

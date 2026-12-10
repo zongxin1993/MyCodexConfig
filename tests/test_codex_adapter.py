@@ -1,5 +1,7 @@
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import shlex
@@ -193,7 +195,7 @@ class InstallerTests(unittest.TestCase):
             config.write_text(config.read_text() + trust)
             upgraded = install.payload()
             upgraded['tools.py'] += b'\n# Upgrade fixture\n'
-            with patch.object(install, 'payload', side_effect=lambda _: upgraded.copy()):
+            with patch.object(install, 'payload', side_effect=lambda *_: upgraded.copy()):
                 result = install.install(home)
                 self.assertEqual(install.install(home)['status'], 'UNCHANGED')
             self.assertNotEqual(result['release'], first['release'])
@@ -219,16 +221,22 @@ class InstallerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             home = self.home(td)
             hook_file = home / '.codex/hooks.json'
-            command = [sys.executable, str(ROOT / 'install.py'), '--home', str(home), '--without-rust']
+            def run_cli(*args):
+                argv = ['install.py', '--home', str(home), '--without-rust', *args]
+                with (patch.object(sys, 'argv', argv),
+                      patch.object(install, 'prepare_ocr', return_value=('bin/ocr', b'fixture')),
+                      patch.object(install, 'probe_ocr'),
+                      contextlib.redirect_stdout(io.StringIO())):
+                    self.assertEqual(install.main(), 0)
             baseline = hook_file.read_bytes()
-            subprocess.check_call(command, stdout=subprocess.DEVNULL)
+            run_cli()
             self.assertEqual(hook_file.read_bytes(), baseline)
-            subprocess.check_call(command + ['--workflow-hooks'], stdout=subprocess.DEVNULL)
+            run_cli('--workflow-hooks')
             enabled = hook_file.read_bytes()
             self.assertNotEqual(enabled, baseline)
-            subprocess.check_call(command, stdout=subprocess.DEVNULL)
+            run_cli()
             self.assertEqual(hook_file.read_bytes(), enabled)
-            subprocess.check_call(command + ['--without-workflow-hooks'], stdout=subprocess.DEVNULL)
+            run_cli('--without-workflow-hooks')
             self.assertEqual(json.loads(hook_file.read_bytes()), {'do': 'not change', 'hooks': {}})
 
     def test_workflow_hooks_malformed_or_collision_refused_before_changes(self):

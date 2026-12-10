@@ -13,6 +13,7 @@ import sys
 import tempfile
 import uuid
 from setup_macos_rust import setup_macos_rust
+from setup_ocr import OCR_VERSION, prepare_ocr, probe_ocr
 
 try:
     import tomllib
@@ -105,7 +106,7 @@ def foreign_config(text, home):
     return text[:a].rstrip() + '\n\n' + ''.join(kept) + text[b + len(END):]
 
 
-def payload(ast_grep=None):
+def payload(ast_grep=None, ocr=None):
     paths = [ROOT / 'tools.py']
     # The activation evaluator is shipped with its existing validation helper.
     paths.extend(p for name in ('evaluate_workflow.py', 'evaluate_engineering.py', 'check_architecture.py',
@@ -124,6 +125,9 @@ def payload(ast_grep=None):
         binary = Path(ast_grep).resolve(strict=True)
         if not binary.is_file() or not os.access(binary, os.X_OK): raise ValueError('ast-grep must be executable')
         result['bin/ast-grep'] = binary.read_bytes()
+    if ocr is not None:
+        relative, binary = ocr
+        result[relative] = binary
     return dict(sorted(result.items()))
 
 
@@ -223,7 +227,7 @@ def is_guard_handler(handler, releases, state_dir):
             and script.parents[2] == releases)
 
 
-def install(home, context7=True, ast_grep=None, workflow_hooks=None):
+def install(home, context7=True, ast_grep=None, workflow_hooks=None, *, ocr=None):
     home = Path(home).absolute(); safe(home)
     config = home / '.codex/config.toml'; guidance = home / '.codex/AGENTS.md'
     safe(config); safe(guidance)
@@ -235,7 +239,8 @@ def install(home, context7=True, ast_grep=None, workflow_hooks=None):
     for name in ('quality', 'context7') if context7 else ('quality',):
         if name in parsed.get('mcp_servers', {}):
             raise ValueError('Foreign MCP collision: ' + name)
-    files = payload(ast_grep)
+    files = payload(ast_grep, ocr)
+    ocr_path = ocr[0] if ocr is not None else None
     identity = sha(b''.join(k.encode() + b'\0' + v for k, v in files.items()))[:20]
     files['release.json'] = (json.dumps({'files': {k: sha(v) for k, v in files.items()}}, sort_keys=True) + '\n').encode()
     release = home / '.local/share/mycodexconfig/releases' / identity
@@ -244,6 +249,8 @@ def install(home, context7=True, ast_grep=None, workflow_hooks=None):
         for relative, data in files.items():
             p = release / relative; safe(p)
             if not p.is_file() or p.read_bytes() != data: raise ValueError('Modified installed release')
+        if ocr_path:
+            probe_ocr(release / ocr_path)
     python = str(Path(sys.executable).resolve())
     desired = {config: managed(foreign, config_block(home, release, python, context7)).encode()}
     tomllib.loads(desired[config].decode())  # validate the full merged configuration before any write
@@ -252,6 +259,8 @@ def install(home, context7=True, ast_grep=None, workflow_hooks=None):
     new_hooks, active_hooks, foreign_stop, trust_changed = merge_hooks(old_hooks, home, release, python, workflow_hooks)
     if new_hooks is not None: desired[hook_config] = new_hooks
     result = {'release': str(release)}
+    if ocr_path:
+        result['ocr'] = {'version': OCR_VERSION, 'path': str(release / ocr_path)}
     warnings = []
     if foreign_stop:
         warnings.append('Existing Stop hooks can affect workflow guard continuation')
@@ -284,7 +293,7 @@ def install(home, context7=True, ast_grep=None, workflow_hooks=None):
     changes = {p: v for p, v in desired.items() if not p.exists() or p.read_bytes() != v}
     if not changes:
         if release.exists(): return {'status': 'UNCHANGED', **result}
-        deploy_release(release, files)
+        deploy_release(release, files, ocr_path)
         return {'status': 'RUNTIME_RESTORED', **result}
     backup = home / '.codex/backups/mycodexconfig' / (datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:8])
     safe(backup); backup.mkdir(parents=True, mode=0o700)
@@ -297,7 +306,7 @@ def install(home, context7=True, ast_grep=None, workflow_hooks=None):
         if old is not None: atomic(backup / 'files' / relative, old)
         manifest['files'][relative] = entry
     atomic(backup / 'manifest.json', (json.dumps(manifest, indent=2) + '\n').encode())
-    if not release.exists(): deploy_release(release, files)
+    if not release.exists(): deploy_release(release, files, ocr_path)
     applied = []
     try:
         for p, data in changes.items():
@@ -321,11 +330,18 @@ def install(home, context7=True, ast_grep=None, workflow_hooks=None):
     return {'status': 'INSTALLED', **result, 'backup': str(backup), 'changed_files': len(changes)}
 
 
-def deploy_release(release, files):
+def deploy_release(release, files, ocr_path=None):
     staging = release.parent / ('.stage-' + uuid.uuid4().hex)
-    for relative, data in files.items(): atomic(staging / relative, data)
-    if 'bin/ast-grep' in files: (staging / 'bin/ast-grep').chmod(0o755)
-    os.replace(staging, release)
+    try:
+        for relative, data in files.items(): atomic(staging / relative, data)
+        if 'bin/ast-grep' in files: (staging / 'bin/ast-grep').chmod(0o755)
+        if ocr_path:
+            (staging / ocr_path).chmod(0o755)
+            probe_ocr(staging / ocr_path)
+        os.replace(staging, release)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging)
 
 
 def rollback(home, backup):
@@ -359,10 +375,17 @@ def main():
                        help='Remove the MyCodexConfig workflow guard hooks')
     parser.set_defaults(workflow_hooks=None)
     parser.add_argument('--ast-grep', type=Path, help='Copy a verified existing ast-grep executable into the independent runtime')
+    parser.add_argument('--ocr-binary', type=Path, help='Use the matching official OCR release file for an offline install')
     args = parser.parse_args()
     try:
-        result = rollback(args.home, args.rollback) if args.rollback else install(
-            args.home, not args.without_context7, args.ast_grep, workflow_hooks=args.workflow_hooks)
+        if args.rollback:
+            result = rollback(args.home, args.rollback)
+        else:
+            home = args.home.absolute()
+            safe(home / '.local/share/mycodexconfig/releases')
+            ocr = prepare_ocr(home, args.ocr_binary)
+            result = install(home, not args.without_context7, args.ast_grep,
+                             workflow_hooks=args.workflow_hooks, ocr=ocr)
         if sys.platform == 'darwin' and not args.rollback and not args.without_rust:
             result['rust_environment'] = setup_macos_rust()
         print(json.dumps(result, ensure_ascii=False, indent=2)); return 0

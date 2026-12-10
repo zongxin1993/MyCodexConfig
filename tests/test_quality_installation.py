@@ -44,6 +44,9 @@ class QualityInstallationTests(unittest.TestCase):
             self.assertEqual((original / 'auth.json').read_text(), 'private-fixture-auth')
             self.assertEqual(json.loads((original / 'hooks.json').read_text()), {'hooks': {}})
             self.assertEqual(install.tomllib.loads((original / 'config.toml').read_text())['model'], 'user-model')
+            relative = Path('skills/codex-quality-review/references/ocr-delegate.md')
+            installed = home / '.codex' / relative
+            self.assertEqual(installed.read_text(), (release / relative).read_text().replace('@RUNTIME@', str(release)))
             self.assertEqual(install.install(home)['status'], 'UNCHANGED')
 
 

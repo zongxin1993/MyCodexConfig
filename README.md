@@ -34,13 +34,14 @@
 
 ## 用到了哪些依赖
 
-日常运行需要 **Python 3.11+、Git，以及已经安装并登录的 Codex**。本项目的安装器和质量服务使用 Python 标准库，普通安装不需要额外安装 Python 包。
+基础组件包括 **Python 3.11+、Git、Codex 和 OpenCodeReview CLI（OCR）**。运行安装前需准备 Python、Git 和已登录的 Codex，安装器会自动准备并校验 OCR。本项目使用 Python 标准库，普通安装无需额外安装 Python 包。
 
 | 依赖或工具 | 用来做什么 | 是否必须 |
 | --- | --- | --- |
 | Codex | 执行开发、调用工具和开展审查 | 必须 |
-| Git | 源码管理和 worktree 隔离 | 必须 |
+| Git | 源码管理和 worktree 隔离。OCR delegate 需要 Git 2.41+ | 必须 |
 | Python 3.11+ | 运行安装器、内置质量服务和辅助脚本 | 必须 |
+| OpenCodeReview CLI（OCR）v1.14.10 | 提供变更文件清单和审查规则 | 必须，自动安装到 MyCodexConfig 的运行目录 |
 | Context7 MCP | 查询第三方库的文档 | 可选，默认配置，可在安装时关闭 |
 | BMAD 审查资料 | 提供独立审查的检查视角 | 固定版本资料随仓库附带，已适配 Codex |
 | ast-grep | 对已定位的代码做语法结构搜索 | 可选，需自行准备可执行文件 |
@@ -48,6 +49,8 @@
 | Hypothesis、PyYAML 等开发依赖 | 运行本配置的部分开发检查 | 按需安装，见 `requirements-dev.txt` |
 
 已有的 Superpowers、GrillMe、RTK 可以按需配合使用，本安装器不负责安装这些插件。内置的 `quality` MCP 由本项目维护，负责项目登记、提供审查资源及可选的结构化门禁。
+
+独立代码审查可按任务启用 OpenCodeReview delegate。请求审查时说明启用 OCR。安装后的审查技能使用受管理的 OCR 路径，Codex reviewer 以原生 Git、源码、测试和验收证据完成审查。详见 [OCR delegate 接入说明](skills/codex-quality-review/references/ocr-delegate.md)。
 
 ## 怎么开始用
 
@@ -63,6 +66,12 @@ python3 install.py
 
 安装器会先备份，再安装技能和独立运行目录，更新本包管理的配置部分。你的模型、provider、登录信息和已有 hooks 会保留。重复安装无变化时返回 `UNCHANGED`。
 
+OCR 自动安装支持 macOS 和 Linux 的 x86-64、arm64。安装器优先复用已通过 SHA-256 校验的 OCR，缺少时从官方发布下载对应平台的资产。成功结果的 `ocr.path` 给出可执行文件位置。离线初装可传入匹配当前平台的官方发布文件。OCR 下载、校验或启动失败时，安装返回 `BLOCKED`，原配置继续可用。 [OCR 官方发布文件](https://github.com/alibaba/open-code-review/releases/tag/v1.14.10)
+
+```sh
+python3 install.py --ocr-binary /path/to/downloaded-ocr
+```
+
 macOS 上，`install.py` 会在配置安装后补齐 Rust 开发环境。也可以单独运行：
 
 ```sh
@@ -73,7 +82,7 @@ python3 setup_macos_rust.py
 
 如果 Apple 弹出 Command Line Tools 安装窗口，完成安装后再运行一次。安装器在 JSON 的 `rust_environment` 中报告补全结果，即使 Codex 配置返回 `UNCHANGED` 也会重试。独立脚本在补全失败或等待 Apple 安装时返回非零退出码。若结果包含 `path_hint`，在当前 shell 执行该命令即可使用 Cargo 目录下的工具。
 
-可以用 `python3 install.py --without-rust` 只安装 Codex 配置。其他平台沿用原来的安装流程。
+可以用 `python3 install.py --without-rust` 跳过 Rust 环境补全。OCR 仍随 Codex 配置安装。
 
 默认配置的 Context7 需要单独授权：
 

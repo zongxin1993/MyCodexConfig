@@ -1,0 +1,11 @@
+[
+  ["git", "diff", "--check", "HEAD"],
+  {
+    "argv": ["/Users/zongxin/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3.12", "-B", "-m", "unittest", "discover", "-s", "tests", "-p", "test_codex_adapter.py", "-v"],
+    "timeout_seconds": 300
+  },
+  {
+    "argv": ["/Users/zongxin/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3.12", "-B", "-m", "unittest", "discover", "-s", "tests", "-p", "test_quality_installation.py", "-v"],
+    "timeout_seconds": 300
+  }
+]
