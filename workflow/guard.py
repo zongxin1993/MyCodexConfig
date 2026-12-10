@@ -18,6 +18,7 @@ import time
 
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from workflow import ocr_review
 from workflow.shellreads import commands, sed_print
 from workflow.snapshot import snapshot
 
@@ -163,6 +164,9 @@ class Store:
         if not isinstance(run, str) or not re.fullmatch(r'[0-9a-f]{32}', run):
             raise ValueError('Invalid check run ID')
         return self.directory / 'logs' / f'{self.key}-{run}-{index}.json'
+
+    def ocr_log(self, request):
+        return self.directory / 'ocr-review' / f'{self.key}-{request}.json'
 
     def archive_reviews(self, reviews):
         if not reviews:
@@ -809,6 +813,8 @@ def hook(event, directory):
                 tool_id = event.get('tool_use_id')
                 turn = event.get('turn_id')
                 launches = state.setdefault('launches', {})
+                if (request and request.get('ocr', {}).get('status') == 'running' and inp.get('task_name') == request['task_name']):
+                    return deny('OCR context for this code review is still being collected')
                 if (request and isinstance(tool_id, str) and tool_id and isinstance(turn, str) and turn
                         and tool_id not in launches and len(launches) < 100
                         and inp.get('task_name') == request['task_name'] and inp.get('fork_turns') == 'none'):
@@ -885,6 +891,7 @@ def cli(args):
         return status(store.read(), store)
     if not store.path.exists(): raise ValueError('No startup receipt for this session')
     if args.action == 'check': return run_checks(store)
+    if args.action == 'review-request': return request_review(store, args.kind)
     with store.locked() as state:
         if not state['active'] or state.get('paused'):
             raise ValueError('No active, unpaused development task from a user prompt')
@@ -908,16 +915,54 @@ def cli(args):
             if state.get('worktree') != fact['root']:
                 state.pop('test', None)
             state['worktree'] = fact['root']
-        elif args.action == 'review-request':
-            if not plan_current(state) or args.kind not in ('plan', 'code'): raise ValueError('Record current plan and review kind first')
-            sid = source_id(state) if args.kind == 'code' else None
-            nonce = secrets.token_hex(16)
-            state['review_request'] = {'request': nonce, 'task_name': 'mycodex_review_' + nonce, 'kind': args.kind,
-                'plan': state['plan']['hash'], 'source': sid, 'worktree': state.get('worktree'),
-                'run': state.get('test', {}).get('run'), 'openers': finding_openers(state['reviews'], args.kind)}
-            if args.kind == 'code' and not check_reasons(state, store, sid):
-                state['review_request']['check_logs'] = digest(state['test']['logs'])
         elif args.action == 'mcp-missing': state['mcp'] = 'missing'
+        return status(state, store)
+
+
+def request_review(store, kind):
+    with store.locked() as state:
+        if not state['active'] or state.get('paused'):
+            raise ValueError('No active, unpaused development task from a user prompt')
+        if not plan_current(state) or kind not in ('plan', 'code'):
+            raise ValueError('Record current plan and review kind first')
+        sid = source_id(state) if kind == 'code' else None
+        nonce = secrets.token_hex(16)
+        request = {'request': nonce, 'task_name': 'mycodex_review_' + nonce, 'kind': kind,
+                   'plan': state['plan']['hash'], 'source': sid, 'worktree': state.get('worktree'),
+                   'run': state.get('test', {}).get('run'), 'openers': finding_openers(state['reviews'], kind)}
+        state['review_request'] = request
+        if kind == 'plan':
+            return status(state, store)
+        if check_reasons(state, store, sid):
+            request['ocr'] = {'status': 'skipped', 'reason': 'Code review requires current successful checks for OCR context'}
+            return status(state, store)
+        request['check_logs'] = digest(state['test']['logs'])
+        request['ocr'] = {'status': 'running'}
+
+    root = request['worktree']
+    exe = Path(__file__).resolve().parents[1] / 'bin/ocr'
+    report = ocr_review.collect(root, exe)
+    with store.locked(wait_for_release=True) as state:
+        if state.get('paused') or state.get('review_request') != request:
+            raise ValueError('Code review request was paused or superseded during OCR collection')
+        if (state.get('worktree') != root or not plan_current(state)
+                or state['plan']['hash'] != request['plan']
+                or state.get('test', {}).get('run') != request['run']
+                or current_source(state) != sid):
+            request['ocr'] = {'status': 'stale', 'reason': 'Review subject changed during OCR collection'}
+        else:
+            record = {'request': nonce, 'plan': request['plan'], 'source': sid, 'worktree': root,
+                      'run': request['run'], **report}
+            path = store.ocr_log(nonce)
+            try:
+                raw = atomic(path, record)
+            except (OSError, ValueError) as exc:
+                request['ocr'] = {'status': 'failed', 'reason': f'Could not save OCR review record: {exc}'[:400]}
+            else:
+                request['ocr'] = {'status': report['status'], 'file': str(path), 'sha256': hashlib.sha256(raw).hexdigest()}
+                if report.get('reason'):
+                    request['ocr']['reason'] = report['reason']
+        state['review_request'] = request
         return status(state, store)
 
 

@@ -18,7 +18,7 @@ For C/C++ changes, load the native verification instructions in codex-cpp-workfl
 
 Check four axes: requirement/AC realization; module responsibilities/dependency direction/error semantics; test validity and missing failure/boundary cases; source-bound evidence and regression risk. Context7 resolves current third-party API details when actually needed; do not send private source/secrets as a documentation query.
 
-For code reviews where the user opts in to OpenCodeReview, follow [OCR delegate](references/ocr-delegate.md) for an additional file inventory and rule hints. The independent reviewer decides findings from repository evidence and uses the normal review and repair protocol.
+For every independent code review, including a repair review, follow [OCR delegate](references/ocr-delegate.md) without waiting for a user request. Read the current Guard request's OCR record when available. Without such a record, try delegate directly in the authorized worktree. The independent reviewer decides findings from repository evidence and uses the normal review and repair protocol.
 
 For ambiguous requirements, compare approved examples, counterexamples, decision tables and assumption sources against the implementation; a well-formed clarification object does not prove user intent. For generated tests inspect the independent oracle and saved counterexample. For mutation evidence distinguish assertion kills from broken baselines, tool errors and timeouts. For external analyzers verify their failing-exit configuration and actual result counts. For environment-sensitive evidence inspect toolchain/platform/lockfile provenance and disclose what the recorded fingerprint does not cover.
 

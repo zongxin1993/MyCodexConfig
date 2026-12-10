@@ -1,6 +1,8 @@
-# Optional OpenCodeReview delegate
+# OpenCodeReview delegate for independent code review
 
-Use during an independent code review when the user requests OCR. Run in the authorized worktree. OpenCodeReview v1.14.10 is a required installation component. In an installed skill set `ocr` to the managed executable path `@RUNTIME@/bin/ocr`. For source-tree use, set it to the supplied absolute path or the matching OCR on PATH. Check `"$ocr" --version` and verify Git 2.41 or later in the same command environment. The host Codex reviewer uses its existing model. The OCR commands below require neither provider setup nor an OCR login.
+Use for every independent code review and repair review. Guard automatically attempts collection at `review-request --kind code` after successful checks. The coordinator supplies its `ocr` status and any record path and SHA-256. Read the exact record, verify its digest and matching request, worktree, source and check run, and check that recorded Git HEAD and index still match. The index digest covers raw `git ls-files --stage -z` bytes. For successful commands, parse their stdout as OCR data. Failed or partial collection can leave unusable output and does not narrow the native review. If Guard supplied a failure or skip reason, record it and continue with the native review. In an independent code review without a Guard OCR record or reason, attempt the delegate commands below.
+
+Run in the authorized worktree. OpenCodeReview v1.14.10 is a required installation component. In an installed skill set `ocr` to the managed executable path `@RUNTIME@/bin/ocr`. For source-tree use, set it to the supplied absolute path or the matching OCR on PATH. Check `"$ocr" --version` and verify Git 2.41 or later in the same command environment. The host Codex reviewer uses its existing model. The OCR commands below require neither provider setup nor an OCR login.
 
 ## Establish review scope with Git
 

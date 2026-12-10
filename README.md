@@ -50,7 +50,7 @@
 
 已有的 Superpowers、GrillMe、RTK 可以按需配合使用，本安装器不负责安装这些插件。内置的 `quality` MCP 由本项目维护，负责项目登记、提供审查资源及可选的结构化门禁。
 
-独立代码审查可按任务启用 OpenCodeReview delegate。请求审查时说明启用 OCR。安装后的审查技能使用受管理的 OCR 路径，Codex reviewer 以原生 Git、源码、测试和验收证据完成审查。详见 [OCR delegate 接入说明](skills/codex-quality-review/references/ocr-delegate.md)。
+独立代码审查和复审默认尝试 OpenCodeReview delegate。Guard 在代码审查请求阶段自动收集 OCR 上下文，普通独立审查由 reviewer 主动调用。Codex reviewer 以原生 Git、源码、测试和验收证据完成审查，并报告 OCR 执行中的限制。详见 [OCR delegate 接入说明](skills/codex-quality-review/references/ocr-delegate.md)。
 
 ## 怎么开始用
 

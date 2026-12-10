@@ -260,6 +260,63 @@ class GuardTests(unittest.TestCase):
             self.event('SubagentStop', agent_id=who, last_assistant_message=g.REVIEW_PREFIX + json.dumps(value))
         self.assertEqual(len(self.state()['reviews']), n)
 
+    def test_code_review_and_rereview_collect_ocr_automatically(self):
+        report = {'status': 'complete', 'commands': []}
+        with patch.object(g.ocr_review, 'collect', return_value=report) as collect:
+            self.prepare()
+            collect.assert_not_called()
+            self.action('check')
+            self.review('code', 'BLOCKED', ['fixture-finding'])
+            self.review('code', closed=['fixture-finding'])
+            self.assertEqual(collect.call_count, 2)
+        reviews = [r for r in self.state()['reviews'] if r['kind'] == 'code']
+        store = g.Store(self.states, self.session)
+        for review in reviews:
+            record = g.load(store.ocr_log(review['request']))
+            self.assertEqual(record['source'], review['subject'])
+            self.assertEqual(record['run'], review['run'])
+            self.assertEqual(record['status'], 'complete')
+        self.assertIn('VERIFIED', self.event('Stop')['systemMessage'])
+
+    def test_ocr_failure_preserves_independent_native_review(self):
+        self.prepare()
+        self.action('check')
+        report = {'status': 'failed', 'commands': [], 'reason': 'fixture failure'}
+        with patch.object(g.ocr_review, 'collect', return_value=report):
+            self.review('code')
+        self.assertIn('VERIFIED', self.event('Stop')['systemMessage'])
+
+    def test_ocr_artifact_directory_collision_preserves_native_review(self):
+        self.prepare()
+        self.action('check')
+        (self.states / 'ocr-review').write_text('not a directory')
+        report = {'status': 'complete', 'commands': []}
+        with patch.object(g.ocr_review, 'collect', return_value=report):
+            result = g.cli(argparse.Namespace(action='review-request', state_dir=self.states,
+                                              session=self.session, kind='code'))
+            record = result['review_request']['ocr']
+            self.assertEqual(record['status'], 'failed')
+            self.assertNotIn('file', record)
+            self.review('code')
+        self.assertIn('VERIFIED', self.event('Stop')['systemMessage'])
+
+    def test_ocr_discards_output_if_source_changes_during_collection(self):
+        self.prepare()
+        self.action('check')
+
+        def change_source(root, exe):
+            # This read would time out if the collector held the state lock.
+            with g.Store(self.states, self.session).locked():
+                (self.wt / 'code.py').write_text('VALUE = 2\n')
+            return {'status': 'complete', 'commands': []}
+
+        with patch.object(g.ocr_review, 'collect', side_effect=change_source):
+            result = g.cli(argparse.Namespace(action='review-request', state_dir=self.states,
+                                              session=self.session, kind='code'))
+        record = result['review_request']['ocr']
+        self.assertEqual(record['status'], 'stale')
+        self.assertNotIn('file', record)
+
     def test_code_review_requested_during_check_cannot_supply_pass_after_completion(self):
         self.prepare()
         run = subprocess.run
