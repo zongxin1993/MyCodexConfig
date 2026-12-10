@@ -415,15 +415,17 @@ def base_context(state, directory):
             'With current successful checks, a BLOCKED code review may close verified prior findings while reporting other open IDs. '
             'Reviewer must read actual plan/source/tests and codex-quality-review; never merely echo this protocol. '
             'Approval requires the direct user prompt: approve plan <current plan hash>. '
-            'Helper: ' + str(helper) + '; arguments: --state-dir '
+            'Interpreter: ' + shlex.quote(sys.executable) + '; Helper: '
+            + shlex.quote(str(helper)) + '; arguments: --state-dir '
             + shlex.quote(str(directory)) + ' --session ' + state['session'] + '; phase: ' + state.get('phase', 'idle'))
 
 
 def guard_python(executable):
-    if not re.fullmatch(r'python(?:3(?:\.\d+)?)?', Path(executable).name):
+    path = Path(executable)
+    if not path.is_absolute() and not re.fullmatch(r'python(?:3(?:\.\d+)?)?', path.name):
         return False
-    path = shutil.which(executable)
-    return path is not None and Path(path).resolve() == Path(sys.executable).resolve()
+    resolved = shutil.which(executable)
+    return resolved is not None and Path(resolved).resolve() == Path(sys.executable).resolve()
 
 
 def read_only_command(command):
@@ -469,13 +471,23 @@ def status_query(event, store):
     if not parts or len(parts) != 1:
         return False
     argv = parts[0]
-    if len(argv) != 7 or argv[2] != 'status' or not guard_python(argv[0]):
+    if not 5 <= len(argv) <= 7 or not guard_python(argv[0]):
         return False
     helper = Path(argv[1])
     if not helper.is_absolute() or helper.resolve() != Path(__file__).resolve():
         return False
-    options = dict(zip(argv[3::2], argv[4::2]))
-    return options == {'--state-dir': str(store.directory), '--session': store.session}
+    remaining = {'--state-dir': str(store.directory), '--session': store.session}
+    action_seen = False
+    arguments = iter(argv[2:])
+    for argument in arguments:
+        if argument == 'status' and not action_seen:
+            action_seen = True
+            continue
+        option, separator, value = argument.partition('=')
+        expected = remaining.pop(option, None)
+        if expected is None or (value if separator else next(arguments, None)) != expected:
+            return False
+    return action_seen and not remaining
 
 
 def patch_paths(command):

@@ -33,8 +33,8 @@ def commands(text, *, compound=True):
         elif char in '<>()' or (not compound and char in '#*?[]{}~'):
             return None
         elif char == '#' and word_start:
-            part = text[start:index].strip()
-            if part:
+            part = text[start:index]
+            if part.strip():
                 parts.append(part)
             newline = text.find('\n', index)
             index = start = len(text) if newline < 0 else newline + 1
@@ -42,11 +42,12 @@ def commands(text, *, compound=True):
         elif char in '\n;&|':
             if not compound and char != '\n':
                 return None
-            part = text[start:index].strip()
-            if part:
+            part = text[start:index]
+            has_command = bool(part.strip())
+            if has_command:
                 parts.append(part)
             if char in '&|':
-                if not part or not text[index + 1:].strip():
+                if not has_command or not text[index + 1:].strip():
                     return None
                 if text[index:index + 2] in ('&&', '||'):
                     index += 1

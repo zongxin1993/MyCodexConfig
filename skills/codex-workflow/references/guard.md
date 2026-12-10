@@ -2,10 +2,10 @@
 
 Read this only when a native `[MyCodexConfig guard]` hook receipt is present. No receipt means guard enforcement is unverified; follow the ordinary workflow and report that limitation. Do not invent hooks or tool names, enable hooks, trust hooks, change configuration, or restart clients from a task.
 
-The receipt supplies the exact helper path, state directory and actual session ID. Use the supplied values with every command:
+The receipt supplies the runtime interpreter, helper path, state directory and actual session ID. Copy the quoted values from the receipt. Use the supplied interpreter for the status query so the hooks recognize it even if the shell's default Python differs.
 
 ```text
-python3 <helper> status --state-dir <directory> --session <actual-id>
+<interpreter> <helper> status --state-dir <directory> --session <actual-id>
 ```
 
 For a substantive development task:

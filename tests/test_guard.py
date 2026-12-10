@@ -1156,7 +1156,9 @@ class GuardTests(unittest.TestCase):
         reads = "git ls-tree --format='%(path)' HEAD\ngit remote -v\nsed -n '1,5p' 'path with `literal` and e.txt'"
         self.assertEqual(pre(reads), {})
         for command in ('rg -n TODO *.py', 'ls foo*', 'git status # inspect checkout',
-                        'ls foo{1,2}.txt', 'cat ~/fixture.txt', 'sed -n 1p -- *.txt'):
+                        'ls foo{1,2}.txt', 'cat ~/fixture.txt', 'sed -n 1p -- *.txt',
+                        r'cat code.py\ ', r'cat code.py\ ; git remote -v',
+                        r'sed -n 1p code.py\ ' + '\ngit remote -v'):
             with self.subTest(command=command):
                 self.assertEqual(pre(command), {})
         for command in ('cat code.py\ntouch other.py', "sed -n '1,5w other.py' code.py",
@@ -1168,7 +1170,8 @@ class GuardTests(unittest.TestCase):
 
     def test_status_never_takes_state_lock(self):
         store = g.Store(self.states, self.session)
-        command = f'{sys.executable} {Path(g.__file__)} status --state-dir {self.states} --session {self.session}'
+        interpreter = self.base / 'fixture Python'
+        interpreter.symlink_to(sys.executable)
         before = (store.path.read_bytes(), store.path.stat().st_ino, set(self.states.iterdir()))
         open_file = os.open
 
@@ -1196,6 +1199,18 @@ class GuardTests(unittest.TestCase):
             return checked
 
         with ExitStack() as stack:
+            stack.enter_context(patch.object(sys, 'executable', str(interpreter)))
+            receipt = g.base_context(self.state(), self.states)
+            python, helper = receipt.split('Interpreter: ', 1)[1].split('; Helper: ', 1)
+            helper, options = helper.split('; arguments: ', 1)
+            prefix = g.shlex.split(f'{python} {helper}')
+            state_option, state_value, session_option, session_value = g.shlex.split(options.split('; phase: ', 1)[0])
+            flag_layouts = (
+                ['status', state_option, state_value, session_option, session_value],
+                [state_option, state_value, 'status', session_option, session_value],
+                [state_option, state_value, session_option, session_value, 'status'],
+                [f'{session_option}={session_value}', 'status', f'{state_option}={state_value}'],
+            )
             stack.enter_context(patch.object(os, 'open', side_effect=reject_write_flags))
             stack.enter_context(patch.object(fcntl, 'flock', side_effect=AssertionError('status requested a lock')))
             for module in (builtins, io):
@@ -1203,9 +1218,15 @@ class GuardTests(unittest.TestCase):
             for name in ('mkdir', 'unlink', 'remove', 'rmdir', 'replace', 'rename'):
                 stack.enter_context(patch.object(os, name, side_effect=observe_mutation(
                     name, 2 if name in ('replace', 'rename') else 1)))
-            self.assertEqual(self.event('PreToolUse', tool_name='Bash', tool_input={'command': command}), {})
-            self.assertEqual(self.action('status')['phase'], 'planning')
-            self.assertEqual(self.event('PostToolUse', tool_name='Bash', tool_input={'command': command}), {})
+            for flags in flag_layouts:
+                with self.subTest(flags=flags):
+                    command = g.shlex.join(prefix + flags)
+                    self.assertEqual(self.event('PreToolUse', tool_name='Bash', tool_input={'command': command}), {})
+                    output = io.StringIO()
+                    with patch.object(sys, 'argv', prefix[1:] + flags), redirect_stdout(output):
+                        self.assertEqual(g.main(), 0)
+                    self.assertEqual(json.loads(output.getvalue())['phase'], 'planning')
+                    self.assertEqual(self.event('PostToolUse', tool_name='Bash', tool_input={'command': command}), {})
         self.assertEqual((store.path.read_bytes(), store.path.stat().st_ino, set(self.states.iterdir())), before)
 
     def test_status_selects_one_complete_snapshot_while_writer_publishes(self):
@@ -1277,7 +1298,8 @@ class GuardTests(unittest.TestCase):
         argv = [sys.executable, str(Path(g.__file__)), 'status', '--session', self.session,
                 '--state-dir', str(self.states)]
         exact = g.shlex.join(argv)
-        examples = (exact + '; pwd', exact + '\npwd',
+        examples = (exact + '; pwd', exact + '\npwd', exact + ' status',
+                    exact + ' --session ' + self.session, exact + ' --kind code',
                     g.shlex.join(argv[:4] + ['another-session'] + argv[5:]),
                     g.shlex.join(argv[:-1] + [str(self.base / 'other-state')]))
         with patch.object(g.Store, 'locked', side_effect=ValueError('normal writer path')):
