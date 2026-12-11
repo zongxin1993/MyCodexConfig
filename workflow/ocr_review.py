@@ -13,11 +13,13 @@ import time
 
 
 OUTPUT_LIMIT = 120_000
+# A preview includes the excluded-file inventory as well as reviewable paths.
+PREVIEW_LIMIT = 768 * 1024
 TIMEOUT = 25
 RULE_BATCH = 32
 
 
-def invoke(argv, cwd, env, deadline, commands):
+def invoke(argv, cwd, env, deadline, commands, *, output_limit=OUTPUT_LIMIT, stdout_sink=None):
     evidence = {'argv': argv, 'exit_code': None}
     commands.append(evidence)
     remaining = deadline - time.monotonic()
@@ -40,10 +42,13 @@ def invoke(argv, cwd, env, deadline, commands):
                         if not chunk:
                             reader.unregister(key.fileobj)
                             continue
-                        limit = OUTPUT_LIMIT - sum(map(len, output.values()))
+                        if key.data == 'stdout' and stdout_sink is not None:
+                            stdout_sink(chunk)
+                            continue
+                        limit = output_limit - sum(map(len, output.values()))
                         output[key.data].extend(chunk[:limit])
                         if len(chunk) > limit:
-                            raise ValueError('OCR review output exceeded its limit')
+                            raise ValueError(f'{Path(argv[0]).name} {argv[1]} output exceeded its limit')
             evidence['exit_code'] = process.wait(timeout=max(0, deadline - time.monotonic()))
         finally:
             if process.poll() is None:
@@ -73,8 +78,9 @@ def git_environment(root, env, deadline):
 
 def git_identity(root, env, deadline):
     head = invoke(['git', 'rev-parse', 'HEAD'], root, env, deadline, []).decode().strip()
-    index = invoke(['git', 'ls-files', '--stage', '-z'], root, env, deadline, [])
-    return {'head': head, 'index_sha256': hashlib.sha256(index).hexdigest()}
+    index = hashlib.sha256()
+    invoke(['git', 'ls-files', '--stage', '-z'], root, env, deadline, [], stdout_sink=index.update)
+    return {'head': head, 'index_sha256': index.hexdigest()}
 
 
 def rule_path(root, value):
@@ -92,7 +98,9 @@ def rule_path(root, value):
 
 
 def delegate(exe, args, root, env, deadline, commands):
-    value = json.loads(invoke([str(exe), 'delegate', *args], root, env, deadline, commands))
+    output_limit = PREVIEW_LIMIT if args[0] == 'preview' else OUTPUT_LIMIT
+    value = json.loads(invoke([str(exe), 'delegate', *args], root, env, deadline, commands,
+                             output_limit=output_limit))
     if not isinstance(value, dict) or value.get('schema_version') != '1':
         raise ValueError('Unrecognized OCR delegate JSON schema')
     return value
