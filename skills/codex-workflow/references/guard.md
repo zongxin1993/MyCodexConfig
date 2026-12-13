@@ -30,6 +30,14 @@ Re-recording the plan for the same task preserves its open findings. To start a 
 
 A self-review is insufficient. Native hooks only cover supported host tool paths; arbitrary shell programs, excluded snapshot inputs and host errors require separate scrutiny. Do not describe this as an operating-system security boundary.
 
+## Desktop worktree attachments
+
+Check the Desktop thread's current cwd and run `pwd -P` in its default shell after attaching or handing off a worktree. Check the target separately with `git -C <worktree> rev-parse --show-toplevel --absolute-git-dir --git-common-dir`. A linked worktree has its own Git directory under the shared Git directory's `worktrees` directory. A Desktop attachment can be present while the thread and its default tools still start in the primary checkout.
+
+Bind the verified target with the session's Guard helper using `bind --root <worktree>` and confirm success. For a direct local file tool launched with the primary checkout as its default cwd, use absolute file targets in the bound worktree. Every patch endpoint, including a move's source and destination, must be in that tree and outside Git metadata and nested repositories. The planning exception applies to the planning directories. Ordinary file writes require plan approval and independent plan review. Shell writes need the bound worktree as their actual working directory and the normal workflow prerequisites.
+
+The Desktop host controls filesystem access. Confirm actual write access with the intended plan edit in the bound worktree. If the host denies it, check the active session's writable roots and use a session with access to the linked worktree. Read access, a Desktop attachment receipt, and a successful Guard bind each confirm a different step. After rebinding, run the approved checks and independent code review for the newly bound tree.
+
 ## Check manifest
 
 `checks.json` is a JSON array of 1 to 12 checks, executed in order. An argument array uses the existing 120-second timeout. To set a timeout for one check, use an object with exactly `argv` and `timeout_seconds`. `argv` is a nonempty array of nonempty strings. `timeout_seconds` must be an integer from 1 to 2147483 inclusive. Both forms can appear in the same manifest.

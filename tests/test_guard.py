@@ -191,6 +191,191 @@ class GuardTests(unittest.TestCase):
         self.prepare(); (self.wt / 'escape').symlink_to(self.root, target_is_directory=True)
         with self.assertRaisesRegex(ValueError, 'Symlink'): self.patch('escape/code.py')
 
+    def file_patch(self, *lines, newline='\n', workdir=None, **event):
+        inp = {'command': newline.join(('*** Begin Patch', *lines, '*** End Patch'))}
+        if workdir is not None:
+            inp['workdir'] = str(workdir)
+        return self.event('PreToolUse', tool_name='apply_patch', tool_input=inp, **event)
+
+    def file_denial(self, result):
+        output = result.get('hookSpecificOutput', {})
+        self.assertEqual(output.get('permissionDecision'), 'deny', result)
+        return output['permissionDecisionReason']
+
+    def test_bound_file_plan_from_primary_and_unbound_planning(self):
+        name = Path('docs/superpowers/plans/new plan.md')
+        self.assertEqual(self.file_patch(f'*** Add File: {name}', '+plan', workdir=self.wt), {})
+        self.file_denial(self.file_patch(f'*** Add File: {self.wt / name}', '+plan'))
+        self.action('bind')
+        self.assertEqual(self.file_patch(f'*** Add File: {self.wt / name}', '+plan'), {})
+        raw = f'*** Begin Patch\n*** Add File: {self.wt / name}\n+plan\n*** End Patch'
+        self.assertEqual(self.event('PreToolUse', tool_name='apply_patch', tool_input=raw), {})
+        self.assertEqual(self.file_patch(f'*** Add File: {name}', '+plan', workdir=self.wt), {})
+        for tool, key in (('Edit', 'file_path'), ('Write', 'path')):
+            with self.subTest(tool=tool):
+                self.assertEqual(self.event('PreToolUse', tool_name=tool,
+                                            tool_input={key: str(self.wt / name)}), {})
+                self.assertEqual(self.event('PreToolUse', tool_name=tool,
+                                            tool_input={key: str(name), 'cwd': str(self.wt)}), {})
+                self.file_denial(self.event('PreToolUse', tool_name=tool, tool_input={key: str(name)}))
+        for path, workdir in ((name, None), (self.root / name, None),
+                              (Path('..') / self.wt.name / name, None), (self.wt / name, self.root)):
+            with self.subTest(path=path, workdir=workdir):
+                self.file_denial(self.file_patch(f'*** Add File: {path}', '+plan', workdir=workdir))
+
+    def test_bound_file_source_requires_approval_and_review(self):
+        def write():
+            return self.file_patch(f'*** Update File: {self.wt / "code.py"}', '@@', '-VALUE = 1', '+VALUE = 2')
+
+        self.action('bind')
+        self.assertIn('direct user approval', self.file_denial(write()))
+        self.prepare()
+        with g.Store(self.states, self.session).locked() as state:
+            approved = state.pop('approved')
+        self.assertIn('direct user approval', self.file_denial(write()))
+        with g.Store(self.states, self.session).locked() as state:
+            state['reviews'] = []
+        self.event('UserPromptSubmit', prompt='approve plan ' + approved)
+        self.assertIn('independent plan review', self.file_denial(write()))
+        self.review('plan')
+        self.assertEqual(write(), {})
+        self.assertEqual(self.state()['phase'], 'implementation')
+
+    def test_bound_file_native_execution_context(self):
+        name = Path('.quality/plan.md')
+        self.action('bind')
+        patch_lines = (f'*** Add File: {self.wt / name}', '+plan')
+        self.assertEqual(self.file_patch(*patch_lines, tool_target_is_remote=False), {})
+        self.file_denial(self.file_patch(*patch_lines, tool_target_is_remote=True))
+        intercepted = {'parent_tool_use_id': 'shell-call', 'workspace_cwd': str(self.root)}
+        self.file_denial(self.file_patch(*patch_lines, **intercepted))
+        self.assertEqual(self.file_patch(f'*** Add File: {name}', '+plan', cwd=str(self.wt), **intercepted), {})
+        self.file_denial(self.file_patch(*patch_lines, workdir=self.wt, **intercepted))
+
+    def test_bound_file_rejects_other_repositories_and_mixed_targets(self):
+        sibling = self.base / 'sibling'; foreign = self.base / 'foreign'
+        self.git(self.root, 'worktree', 'add', '--detach', str(sibling), 'HEAD')
+        foreign.mkdir()
+        self.git(foreign, 'init', '-q')
+        name = Path('docs/superpowers/plans/plan.md')
+        self.action('bind')
+        for root in (self.root, sibling, foreign):
+            with self.subTest(root=root):
+                self.file_denial(self.file_patch(f'*** Add File: {root / name}', '+plan'))
+                self.file_denial(self.file_patch(f'*** Add File: {self.wt / name}', '+plan',
+                                                 f'*** Delete File: {root / name}'))
+        self.file_denial(self.file_patch(f'*** Add File: {name}', '+plan', workdir=sibling))
+        self.file_denial(self.file_patch(f'*** Add File: {self.wt / name}', '+plan', cwd=str(sibling)))
+        with self.assertRaisesRegex(ValueError, 'another repository'):
+            self.file_patch(f'*** Add File: {name}', '+plan', workdir=foreign)
+
+    def test_bound_file_move_checks_both_endpoints(self):
+        plan = self.wt / '.quality/moving.md'
+        another_plan = self.wt / '.quality/revised.md'
+        source = self.wt / 'code.py'
+        outside = self.root / 'code.py'
+        plan.parent.mkdir()
+        plan.write_text('VALUE = 1\n')
+        self.action('bind')
+
+        def move(start, end):
+            return self.file_patch(f'*** Update File: {start}', f'*** Move to: {end}', '@@', '-VALUE = 1', '+VALUE = 2')
+
+        self.assertEqual(move(plan, another_plan), {})
+        revised_source = self.wt / 'revised.py'
+        self.file_denial(move(plan, revised_source))
+        self.prepare()
+        self.assertEqual(move(plan, revised_source), {})
+        for start, end in ((source, outside), (outside, source), (plan, outside), (outside, plan)):
+            with self.subTest(start=start, end=end):
+                self.file_denial(move(start, end))
+
+    def test_bound_file_rejects_git_metadata_nested_repos_and_symlinks(self):
+        self.prepare()
+        plan_dir = self.wt / '.quality'
+        nested = plan_dir / 'nested'; nested.mkdir()
+        self.git(nested, 'init', '-q')
+        linked = plan_dir / 'nested-linked'
+        self.git(self.root, 'worktree', 'add', '--detach', str(linked), 'HEAD')
+        for name in (self.wt / '.git', nested / 'new' / 'plan.md', linked / 'new' / 'plan.md',
+                     plan_dir / '.git' / 'config'):
+            with self.subTest(name=name):
+                self.file_denial(self.file_patch(f'*** Add File: {name}', '+plan'))
+        link = plan_dir / 'other'
+        link.symlink_to(self.root, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, 'Symlink'):
+            self.file_patch(f'*** Add File: {link / "plan.md"}', '+plan')
+
+    def test_bound_file_rejects_nested_bare_repo_before_plan_approval(self):
+        planning = self.wt / '.quality'
+        bare = planning / 'bare'; bare.mkdir(parents=True)
+        self.git(bare, 'init', '--bare', '-q')
+        self.action('bind')
+        self.file_denial(self.file_patch(f'*** Delete File: {bare / "HEAD"}'))
+        self.file_denial(self.file_patch(f'*** Add File: {bare / "new" / "plan.md"}', '+plan'))
+        normal = planning / 'normal'; normal.mkdir()
+        (normal / 'HEAD').write_text('notes\n')
+        self.assertEqual(self.file_patch(f'*** Add File: {normal / "plan.md"}', '+plan'), {})
+
+    def test_bound_file_update_context_is_not_a_file_header(self):
+        self.action('bind')
+        plan = self.wt / '.quality/plan.md'
+        plan.parent.mkdir()
+        outside = self.root / 'code.py'
+        for context in (f'*** Update File: {outside}', f'*** Move to: {outside}',
+                        '*** Environment ID: example'):
+            with self.subTest(context=context):
+                plan.write_text(context + '\n')
+                self.assertEqual(self.file_patch(f'*** Update File: {plan}', '@@',
+                                                 ' ' + context, '+additional text'), {})
+        self.file_denial(self.file_patch(f'*** Update File: {plan}', '@@',
+                                         ' *** Environment ID: example', '+additional text',
+                                         f'*** Delete File: {outside}'))
+
+    def test_bound_file_patch_parser_checks_all_declared_targets(self):
+        self.action('bind')
+        plan = self.wt / '.quality/plan with spaces.md'
+        other_plan = self.wt / '.quality/revised.md'
+        first = (f'*** Add File: {plan}', '+plan')
+        self.assertEqual(self.file_patch(*first, f'*** Delete File: {other_plan}', newline='\r\n'), {})
+        self.file_denial(self.file_patch(*first, f'*** Delete File: {self.root / "code.py"}', newline='\r\n'))
+        for lines in (
+            (*first, f' *** Delete File: {other_plan}'),
+            (f'*** Update File: {plan}', f'*** Move to: {other_plan} ', '@@', '-old', '+new'),
+            ('*** Environment ID: unconfirmed-locality', *first),
+            (*first, '*** Delete File: '),
+            (),
+        ):
+            with self.subTest(lines=lines), self.assertRaises(ValueError):
+                self.file_patch(*lines)
+        command = f'*** Begin Patch\n*** Delete File: {plan}\n*** End Patch'
+        with self.assertRaises(ValueError):
+            self.event('PreToolUse', tool_name='apply_patch',
+                       tool_input={'command': command, 'patch': command + '\n'})
+
+    def test_bound_file_shell_keeps_execution_directory_and_gate(self):
+        def shell(**options):
+            return self.event('PreToolUse', tool_name='Bash', tool_input={'command': 'touch code.py', **options})
+
+        self.action('bind')
+        self.assertIn('direct user approval', self.file_denial(shell(workdir=str(self.wt))))
+        self.prepare()
+        self.assertIn('read-only', self.file_denial(shell()))
+        self.assertEqual(shell(workdir=str(self.wt)), {})
+
+    def test_bound_file_rebind_uses_new_root_and_invalidates_code_evidence(self):
+        self.prepare()
+        self.assertEqual(self.action('check')['test']['status'], 'complete')
+        self.review('code')
+        self.assertEqual(self.action('status')['missing'], [])
+        sibling = self.base / 'sibling'
+        self.git(self.root, 'worktree', 'add', '--detach', str(sibling), 'HEAD')
+        result = g.cli(argparse.Namespace(action='bind', session=self.session, state_dir=self.states, root=sibling))
+        self.assertIsNone(result['test'])
+        self.assertIn('obtain independent code review on current source', result['missing'])
+        self.file_denial(self.file_patch(f'*** Delete File: {self.wt / "code.py"}'))
+        self.assertEqual(self.file_patch(f'*** Delete File: {sibling / "code.py"}'), {})
+
     def test_native_mcp_missing_degrades_but_cannot_accept(self):
         self.prepare(mcp=False)
         self.assertEqual(self.patch(), {})

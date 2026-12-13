@@ -515,18 +515,99 @@ def status_query(event, store):
     return action_seen and not remaining
 
 
+PATCH_FILE_HEADER = re.compile(r'^\*\*\* (Add File|Update File|Delete File|Move to):')
+
+
 def patch_paths(command):
-    if not isinstance(command, str): return []
-    return re.findall(r'^\*\*\* (?:Add|Update|Delete) File: (.+)$', command, re.M) + re.findall(r'^\*\*\* Move to: (.+)$', command, re.M)
+    names = []
+    has_file = False
+    in_update = False
+    for raw in command.split('\n'):
+        line = raw.removesuffix('\r')
+        if in_update and line.startswith(' '):
+            # The native parser reads space-prefixed lines in updates as context.
+            continue
+        header = line.lstrip()
+        if header.startswith('*** Environment ID:'):
+            raise ValueError('Cannot confirm local patch environment')
+        match = PATCH_FILE_HEADER.match(header)
+        if not match:
+            if header.rstrip() in ('*** Begin Patch', '*** End Patch'):
+                in_update = False
+            continue
+        endpoint = header[match.end():]
+        name = endpoint[1:]
+        # A native parser may trim these headers differently. Refuse the whole
+        # patch when the spelling of any endpoint is ambiguous.
+        if (header != line or not endpoint.startswith(' ') or not name
+                or name != name.strip() or '\r' in name):
+            raise ValueError('Ambiguous patch file target')
+        names.append(name)
+        if match[1] != 'Move to':
+            has_file = True
+            in_update = match[1] == 'Update File'
+    if not has_file:
+        raise ValueError('Missing actual file target')
+    return names
 
 
-def target_paths(tool, inp, cwd):
+def file_input(inp, *keys):
+    values = [inp[key] for key in keys if key in inp]
+    if not values:
+        return None
+    first = values[0]
+    if not isinstance(first, str) or not first or any(value != first for value in values[1:]):
+        raise ValueError('Ambiguous file tool input')
+    return first
+
+
+def file_names(tool, inp):
     if tool == 'apply_patch':
-        names = patch_paths(inp.get('patch', inp.get('input', inp.get('command', inp.get('cmd', '')))))
+        command = file_input(inp, 'patch', 'input', 'command', 'cmd')
+        names = patch_paths(command) if command is not None else []
     else:
-        names = [inp.get('file_path', inp.get('path', ''))]
-    if not names or any(not name for name in names): raise ValueError('Missing actual file target')
-    return [safe(Path(cwd) / name).resolve() for name in names]
+        name = file_input(inp, 'file_path', 'path')
+        names = [name] if name is not None else []
+    if not names or any('\0' in name for name in names):
+        raise ValueError('Missing or invalid file target')
+    return [Path(name) for name in names]
+
+
+def file_worktree(state, fact, *, absolute_from_default):
+    bound = state.get('worktree')
+    if fact['isolated'] and (not bound or fact['root'] == bound):
+        return Path(fact['root'])
+    if bound and not fact['isolated'] and absolute_from_default:
+        linked = valid_root(state, bound)
+        if linked['isolated'] and linked['root'] == bound:
+            return Path(bound)
+    return None
+
+
+def is_git_metadata_directory(path):
+    head = path / 'HEAD'
+    if not (head.is_file() or head.is_symlink()):
+        return False
+    # Ask Git about this directory itself. Repository discovery would see the
+    # outer worktree for ordinary directories containing a file named HEAD.
+    try:
+        git(path, 'rev-parse', '--resolve-git-dir', '.')
+    except subprocess.CalledProcessError:
+        return False
+    return True
+
+
+def inside_file_worktree(root, path):
+    if root not in path.parents:
+        return False
+    for parent in (path, *path.parents):
+        if parent == root:
+            return True
+        marker = parent / '.git'
+        if (parent.name.casefold() == '.git' or marker.exists() or marker.is_symlink()
+                or is_git_metadata_directory(parent)):
+            return False
+    return False
 
 
 def planning_paths(paths, root):
@@ -768,7 +849,7 @@ def hook(event, directory):
     # Existing sessions with no new guard startup stay untouched.
     if not store.path.exists(): return {}
     with store.locked() as state:
-        valid_root(state, event['cwd'])
+        event_root = valid_root(state, event['cwd'])
         if name == 'SessionStart': return context(name, base_context(state, directory))
         if name == 'Interrupt':
             pause(state)
@@ -826,21 +907,36 @@ def hook(event, directory):
                 return {}
             if tool in SHELL_TOOLS and read_only_command(shell_command(inp)): return {}
             effective = inp.get('workdir', inp.get('cwd', event['cwd']))
-            paths = None
-            if tool in ('apply_patch', 'Edit', 'Write'):
-                paths = target_paths(tool, inp, effective)
-                valid_root(state, effective)
-                if identity(effective)['isolated'] and planning_paths(paths, identity(effective)['root']): return {}
-            mutating = tool in ('Bash', 'exec_command', 'functions.exec_command', 'apply_patch', 'Edit', 'Write')
-            if mutating:
+            file_write = tool in ('apply_patch', 'Edit', 'Write')
+            file_root = None
+            if file_write:
+                remote = event.get('tool_target_is_remote')
+                if (remote is not None and remote is not False) or inp.get('environment_id') is not None:
+                    return deny('Cannot confirm a local file tool target')
+                explicit_cwd = file_input(inp, 'workdir', 'cwd')
+                intercepted = event.get('parent_tool_use_id') is not None or event.get('workspace_cwd') is not None
+                if intercepted and explicit_cwd is not None and explicit_cwd != event['cwd']:
+                    return deny('Conflicting execution directories for file tool')
+                names = file_names(tool, inp)
+                paths = [safe(Path(effective) / path).resolve() for path in names]
+                fact = event_root if explicit_cwd is None else valid_root(state, effective)
+                absolute_from_default = (explicit_cwd is None and not intercepted
+                                         and all(path.is_absolute() for path in names))
+                file_root = file_worktree(state, fact, absolute_from_default=absolute_from_default)
+                if file_root is not None:
+                    if (any(part.casefold() == '.git' for name in names for part in name.parts)
+                            or any(not inside_file_worktree(file_root, path) for path in paths)):
+                        return deny('Every write target must stay inside the bound worktree and outside nested Git repositories and metadata')
+                    if planning_paths(paths, file_root):
+                        return {}
+            if file_write or tool in SHELL_TOOLS:
                 reasons = pending(state)
                 # Explicit degradation permits implementation; acceptance still requires native MCP.
                 if state.get('mcp') == 'missing': reasons = [r for r in reasons if not r.startswith('quality MCP')]
                 if reasons: return deny('Workflow prerequisites: ' + '; '.join(reasons))
-                root = effective
-                if identity(root)['root'] != state['worktree']: return deny('Primary source is read-only; use bound worktree')
-                if paths and any(Path(state['worktree']) not in path.parents for path in paths):
-                    return deny('Every write target must stay inside the bound worktree')
+                in_worktree = file_root is not None if file_write else identity(effective)['root'] == state['worktree']
+                if not in_worktree:
+                    return deny('Primary source is read-only; use bound worktree')
                 state['phase'] = 'implementation'
             return {}
         if name == 'PostToolUse':
