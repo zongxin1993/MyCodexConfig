@@ -286,6 +286,58 @@ class GuardTests(unittest.TestCase):
             self.review('code')
         self.assertIn('VERIFIED', self.event('Stop')['systemMessage'])
 
+    def test_ocr_record_budget_preserves_verified_batch_prefix(self):
+        self.prepare()
+        paths = ['code.py', 'tests/test_value.py'] + [f'entry-{n:02d}.py' for n in range(31)]
+        for path in paths[2:]:
+            (self.wt / path).touch()
+        self.action('check')
+        exe = self.base / 'bin/ocr'
+        exe.parent.mkdir()
+        exe.touch(mode=0o700)
+        invoke = g.ocr_review.invoke
+
+        for oversized in (False, True):
+            with self.subTest(oversized=oversized):
+                def run(argv, cwd, env, deadline, commands, **kwargs):
+                    if argv[0] != str(exe):
+                        return invoke(argv, cwd, env, deadline, commands, **kwargs)
+                    stderr = ''
+                    if argv[2] == 'preview':
+                        response = {'mode': 'workspace', 'reviewable_files': [{'path': path} for path in paths]}
+                    else:
+                        response = {'groups': [{'files': argv[6:]}]}
+                        if oversized and argv[6:] == paths[32:]:
+                            # The command output fits its own cap, but escaping its tabs
+                            # alone exceeds the serialized Guard record budget.
+                            stderr = '\t' * 6_000
+                    stdout = json.dumps({'schema_version': '1', **response})
+                    commands.append({'argv': argv, 'exit_code': 0, 'stdout': stdout, 'stderr': stderr})
+                    return stdout.encode()
+
+                with (patch.object(g, '__file__', str(self.base / 'workflow/guard.py')),
+                      patch.object(g, 'MAX_BYTES', 10_000),
+                      patch.object(g.ocr_review, 'git_environment', return_value={**os.environ, 'GIT_OPTIONAL_LOCKS': '0'}),
+                      patch.object(g.ocr_review, 'invoke', side_effect=run)):
+                    req = g.request_review(g.Store(self.states, self.session), 'code')['review_request']
+
+                summary = req['ocr']
+                expected_count = 32 if oversized else 33
+                self.assertEqual(summary['status'], 'partial' if oversized else 'complete', summary)
+                self.assertEqual((summary.get('eligible_count'), summary.get('covered_count')), (33, expected_count))
+                raw = Path(summary['file']).read_bytes()
+                self.assertLessEqual(len(raw), 10_000)
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), summary['sha256'])
+                record = g.load(summary['file'])
+                for key in ('request', 'plan', 'source', 'worktree', 'run'):
+                    self.assertEqual(record[key], req[key])
+                self.assertEqual((record['eligible_count'], record['covered_count']), (33, expected_count))
+                self.assertEqual([cmd['argv'][6:] for cmd in record['commands'][1:]],
+                                 [paths[:32]] if oversized else [paths[:32], paths[32:]])
+                if oversized:
+                    self.assertEqual(record['failed_batch'], 2)
+                    self.assertIn('record size limit', record['reason'])
+
     def test_ocr_artifact_directory_collision_preserves_native_review(self):
         self.prepare()
         self.action('check')
@@ -304,7 +356,7 @@ class GuardTests(unittest.TestCase):
         self.prepare()
         self.action('check')
 
-        def change_source(root, exe):
+        def change_source(root, exe, *, record_fits):
             # This read would time out if the collector held the state lock.
             with g.Store(self.states, self.session).locked():
                 (self.wt / 'code.py').write_text('VALUE = 2\n')

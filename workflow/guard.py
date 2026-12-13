@@ -60,9 +60,13 @@ WORKFLOW_SKILL = Path('skills/codex-workflow/SKILL.md')
 RECEIPT_KEYS = {'kind', 'subject', 'verdict', 'findings', 'closed', 'request'}
 
 
+def json_bytes(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False).encode()
+
+
 def digest(value):
     try:
-        data = json.dumps(value, sort_keys=True, ensure_ascii=False).encode()
+        data = json_bytes(value)
     except RecursionError as exc:
         raise ValueError('JSON nesting limit exceeded') from exc
     return hashlib.sha256(data).hexdigest()
@@ -113,7 +117,7 @@ def load(path):
 
 def atomic(path, value):
     path = safe(path)
-    data = json.dumps(value, ensure_ascii=False, sort_keys=True).encode()
+    data = json_bytes(value)
     if len(data) > MAX_BYTES:
         raise ValueError('State size limit')
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -941,7 +945,13 @@ def request_review(store, kind):
 
     root = request['worktree']
     exe = Path(__file__).resolve().parents[1] / 'bin/ocr'
-    report = ocr_review.collect(root, exe)
+    binding = {'request': nonce, 'plan': request['plan'], 'source': sid, 'worktree': root,
+               'run': request['run']}
+
+    def record_fits(report):
+        return len(json_bytes({**binding, **report})) <= MAX_BYTES
+
+    report = ocr_review.collect(root, exe, record_fits=record_fits)
     with store.locked(wait_for_release=True) as state:
         if state.get('paused') or state.get('review_request') != request:
             raise ValueError('Code review request was paused or superseded during OCR collection')
@@ -951,8 +961,7 @@ def request_review(store, kind):
                 or current_source(state) != sid):
             request['ocr'] = {'status': 'stale', 'reason': 'Review subject changed during OCR collection'}
         else:
-            record = {'request': nonce, 'plan': request['plan'], 'source': sid, 'worktree': root,
-                      'run': request['run'], **report}
+            record = {**binding, **report}
             path = store.ocr_log(nonce)
             try:
                 raw = atomic(path, record)
@@ -960,8 +969,9 @@ def request_review(store, kind):
                 request['ocr'] = {'status': 'failed', 'reason': f'Could not save OCR review record: {exc}'[:400]}
             else:
                 request['ocr'] = {'status': report['status'], 'file': str(path), 'sha256': hashlib.sha256(raw).hexdigest()}
-                if report.get('reason'):
-                    request['ocr']['reason'] = report['reason']
+                for key in ('reason', 'eligible_count', 'covered_count', 'failed_batch'):
+                    if key in report:
+                        request['ocr'][key] = report[key]
         state['review_request'] = request
         return status(state, store)
 

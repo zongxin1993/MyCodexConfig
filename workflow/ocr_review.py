@@ -16,7 +16,9 @@ OUTPUT_LIMIT = 120_000
 # A preview includes the excluded-file inventory as well as reviewable paths.
 PREVIEW_LIMIT = 768 * 1024
 TIMEOUT = 25
+IDENTITY_RESERVE = 5
 RULE_BATCH = 32
+COLLECTION_ERRORS = (OSError, ValueError, subprocess.SubprocessError, RecursionError)
 
 
 def invoke(argv, cwd, env, deadline, commands, *, output_limit=OUTPUT_LIMIT, stdout_sink=None):
@@ -50,6 +52,8 @@ def invoke(argv, cwd, env, deadline, commands, *, output_limit=OUTPUT_LIMIT, std
                         if len(chunk) > limit:
                             raise ValueError(f'{Path(argv[0]).name} {argv[1]} output exceeded its limit')
             evidence['exit_code'] = process.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError('OCR review collection timed out') from exc
         finally:
             if process.poll() is None:
                 process.kill()
@@ -106,53 +110,118 @@ def delegate(exe, args, root, env, deadline, commands):
     return value
 
 
-def collect(root, exe):
+def validate_rules(result, batch):
+    groups = result.get('groups')
+    if not isinstance(groups, list):
+        raise ValueError('Invalid OCR rule groups')
+    requested = set(batch)
+    matched = set()
+    for group in groups:
+        if not isinstance(group, dict) or not isinstance(group.get('files'), list):
+            raise ValueError('Invalid OCR rule group')
+        for path in group['files']:
+            if not isinstance(path, str) or path not in requested:
+                raise ValueError('OCR rule group contains an unrequested path')
+            matched.add(path)
+    if matched != requested:
+        raise ValueError('OCR returned incomplete rule coverage')
+
+
+def require_collection_time(deadline):
+    if time.monotonic() >= deadline:
+        raise TimeoutError('OCR review collection timed out')
+
+
+def retain_evidence(report, evidence, record_fits, deadline, **fields):
+    require_collection_time(deadline)
+    candidate = {**report, **fields, 'commands': [*report['commands'], *evidence]}
+    fits = record_fits is None or record_fits(candidate)
+    require_collection_time(deadline)
+    if not fits:
+        raise ValueError('OCR evidence would exceed the Guard record size limit')
+    report.update(candidate)
+
+
+def collect_commands(root, exe, env, deadline, report, record_fits):
+    batch_number = 0
+    try:
+        evidence = []
+        preview = delegate(exe, ['preview', '--format', 'json'], root, env, deadline, evidence)
+        reviewable = preview.get('reviewable_files')
+        if preview.get('mode') != 'workspace' or not isinstance(reviewable, list):
+            raise ValueError('Unexpected OCR workspace preview')
+        paths = {}
+        for item in reviewable:
+            if time.monotonic() >= deadline:
+                raise TimeoutError('OCR review collection timed out while checking preview paths')
+            if not isinstance(item, dict):
+                raise ValueError('Invalid OCR preview entry')
+            path = item.get('path')
+            if rule_path(root, path):
+                paths[path] = None
+        paths = list(paths)
+        report['eligible_count'] = len(paths)
+        if not paths:
+            retain_evidence(report, evidence, record_fits, deadline, status='preview-only',
+                            reason='No eligible regular files for rules')
+            return
+        retain_evidence(report, evidence, record_fits, deadline, status='complete')
+        for batch_number, start in enumerate(range(0, len(paths), RULE_BATCH), 1):
+            batch = paths[start:start + RULE_BATCH]
+            evidence = []
+            result = delegate(exe, ['rule', '--format', 'json', '--', *batch], root, env, deadline, evidence)
+            validate_rules(result, batch)
+            retain_evidence(report, evidence, record_fits, deadline, covered_count=start + len(batch))
+    except COLLECTION_ERRORS as exc:
+        report.update(status='partial' if report['commands'] else 'failed', reason=str(exc)[:400])
+        if batch_number:
+            report['failed_batch'] = batch_number
+
+
+def fit_partial_record(report, record_fits):
+    if record_fits is None or record_fits(report):
+        return
+    # Failure metadata can make a previously valid prefix too large.
+    report['reason'] = report['reason'][:335] + '. Some earlier evidence exceeded the Guard record size limit.'
+    commands = report['commands']
+    while commands and not record_fits(report):
+        commands.pop()
+        report['covered_count'] = max(0, len(commands) - 1) * RULE_BATCH
+    if not commands:
+        report['status'] = 'failed'
+
+
+def discard_evidence(report, status, reason):
+    if report['status'] in ('partial', 'failed') and report.get('reason'):
+        reason = reason[:220] + '. OCR collection: ' + report['reason']
+    report.pop('git', None)
+    return {**report, 'status': status, 'reason': reason[:400], 'commands': [], 'covered_count': 0}
+
+
+def collect(root, exe, *, record_fits=None):
     root = Path(root)
-    commands = []
-    report = {'status': 'failed', 'commands': commands}
+    report = {'status': 'failed', 'commands': [], 'covered_count': 0}
     deadline = time.monotonic() + TIMEOUT
+    collection_deadline = deadline - IDENTITY_RESERVE
     try:
         if not exe.is_file() or not os.access(exe, os.X_OK):
             return {**report, 'reason': 'Managed OCR executable is unavailable'}
         # OCR may maintain its own local state. Keep it outside the reviewed source.
         with tempfile.TemporaryDirectory(prefix='mycodex-review-ocr-') as directory:
-            env = git_environment(root, {**os.environ, 'OCR_HOME': directory, 'GIT_OPTIONAL_LOCKS': '0'}, deadline)
-            report['git'] = git_identity(root, env, deadline)
-            preview = delegate(exe, ['preview', '--format', 'json'], root, env, deadline, commands)
-            reviewable = preview.get('reviewable_files')
-            if preview.get('mode') != 'workspace' or not isinstance(reviewable, list):
-                raise ValueError('Unexpected OCR workspace preview')
-            paths = []
-            for item in reviewable:
-                if not isinstance(item, dict):
-                    raise ValueError('Invalid OCR preview entry')
-                path = item.get('path')
-                if rule_path(root, path):
-                    paths.append(path)
-            paths = list(dict.fromkeys(paths))
-            if paths:
-                # Limit both argument size and the number of rule calls per request.
-                batch = paths[:RULE_BATCH]
-                result = delegate(exe, ['rule', '--format', 'json', '--', *batch], root, env, deadline, commands)
-                groups = result.get('groups')
-                if not isinstance(groups, list):
-                    raise ValueError('Invalid OCR rule groups')
-                matched = set()
-                for group in groups:
-                    if not isinstance(group, dict) or not isinstance(group.get('files'), list):
-                        raise ValueError('Invalid OCR rule group')
-                    if any(not isinstance(path, str) or path not in batch for path in group['files']):
-                        raise ValueError('OCR rule group contains an unrequested path')
-                    matched.update(group['files'])
-                if matched != set(batch):
-                    raise ValueError('OCR returned incomplete rule coverage')
-            if git_identity(root, env, deadline) != report['git']:
-                return {'status': 'stale', 'reason': 'Git HEAD or index changed during OCR collection', 'commands': []}
-            if not paths:
-                return {**report, 'status': 'preview-only', 'reason': 'No eligible regular files for rules'}
-            if len(paths) > RULE_BATCH:
-                return {**report, 'status': 'partial', 'reason': f'Rule lookup limited to {RULE_BATCH} eligible paths'}
-            return {**report, 'status': 'complete'}
-    except (OSError, ValueError, subprocess.SubprocessError, RecursionError) as exc:
-        status = 'partial' if commands and commands[0]['exit_code'] == 0 else 'failed'
-        return {**report, 'status': status, 'reason': str(exc)[:400]}
+            env = git_environment(root, {**os.environ, 'OCR_HOME': directory, 'GIT_OPTIONAL_LOCKS': '0'},
+                                  collection_deadline)
+            report['git'] = git_identity(root, env, collection_deadline)
+            collect_commands(root, exe, env, collection_deadline, report, record_fits)
+            try:
+                final_identity = git_identity(root, env, deadline)
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('Git identity check timed out')
+            except COLLECTION_ERRORS as exc:
+                return discard_evidence(report, 'failed', f'Could not confirm Git HEAD and index: {exc}')
+            if final_identity != report['git']:
+                return discard_evidence(report, 'stale', 'Git HEAD or index changed during OCR collection')
+        if report['status'] == 'partial':
+            fit_partial_record(report, record_fits)
+    except COLLECTION_ERRORS as exc:
+        return discard_evidence(report, 'failed', str(exc))
+    return report
