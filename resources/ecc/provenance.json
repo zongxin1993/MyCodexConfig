@@ -1,0 +1,22 @@
+{
+  "upstream": "https://github.com/affaan-m/ECC",
+  "license": "MIT",
+  "outputs": {
+    "search-first.md": {
+      "commit": "c05b2d6614f62f6db0047669aa4eefb223d478f9",
+      "path": "skills/search-first/SKILL.md",
+      "adaptation": "Apply the existing MyCodexConfig reuse check first. Keep the candidate comparison, sources, and adoption decision in the current plan.",
+      "sha256": "dd94e0b9050d69b175f594243042fa95f4610ff71055c33b26e9f9295ee3488f"
+    },
+    "brownfield-retrospective.md": {
+      "commit": "4adeee6732a12d1540f49a4d50a38ce8c97f9a53",
+      "path": "skills/brownfield-retrospective/SKILL.md",
+      "adaptation": "Use a read-only retrospective with evidence and recommendations linked to the project's current artifacts.",
+      "sha256": "09b0cbd41885015fe35a32f335af8e71810f3e9bfff1928b57d8d4289a383aa3"
+    }
+  },
+  "evaluation_method": {
+    "commit": "4adeee6732a12d1540f49a4d50a38ce8c97f9a53",
+    "path": "docs/gateguard/question-effectiveness.md"
+  }
+}

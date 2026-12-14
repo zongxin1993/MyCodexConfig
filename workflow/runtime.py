@@ -1,6 +1,7 @@
 """Registered projects: inspection, frozen policies and narrow registry onboarding."""
 import json
 import copy
+from hashlib import sha256
 from pathlib import Path
 from .contract import digest, contract_id, validate_contract
 from .snapshot import snapshot
@@ -8,6 +9,8 @@ from .gate import evaluate_gate, evaluate_plan
 from .evidence import collect_evidence
 from .schema import check
 from .files import safe_quality_dir, atomic_json
+
+ECC_GUIDES = ('search-first.md', 'brownfield-retrospective.md')
 
 def read_json(path):
     def reject_constant(value): raise ValueError('Nonfinite JSON number')
@@ -115,6 +118,8 @@ class Runtime:
         resources = {'schema/' + p.name.removesuffix('.schema.json'): p for p in (package / 'schemas').glob('*.schema.json')}
         example = package / 'examples/contract.example.json'
         if example.is_file(): resources['example/contract'] = example
+        resources.update({'ecc/' + name: package / 'resources' / 'ecc' / name
+                          for name in ECC_GUIDES})
         for mode in ('quick', 'thorough'):
             directory = package / 'resources' / 'bmad' / mode
             if not directory.is_dir(): continue
@@ -129,6 +134,9 @@ class Runtime:
         resources = self._resources()
         if name not in resources: raise ValueError('Unknown public package resource')
         target = resources[name]
+        if name.startswith('ecc/'):
+            return {'name': name, 'content': self._ecc_guide(target),
+                    'source': 'Pinned ECC public package resource'}
         if target.is_symlink() or target.stat().st_size > 2_000_000: raise ValueError('Unsafe public resource')
         package = Path(__file__).resolve().parents[1]
         release = package / 'release.json'
@@ -149,6 +157,40 @@ class Runtime:
         text = text.replace(str(package), 'quality-runtime:')
         return {'name': name, 'content': text,
                 'source': 'Pinned public package resource; no project/user directory contents'}
+
+    def _ecc_guide(self, target):
+        package = Path(__file__).resolve().parents[1]
+        directory = package / 'resources' / 'ecc'
+        manifest = directory / 'provenance.json'
+        release = package / 'release.json'
+        for path in (directory.parent, directory, target, manifest, release):
+            if path.is_symlink():
+                raise ValueError('Unsafe ECC public resource')
+        if any(not path.is_file() or path.stat().st_size > 2_000_000 for path in (manifest, target)):
+            raise ValueError('Missing or oversized ECC public resource')
+        manifest_bytes = manifest.read_bytes()
+        content = target.read_bytes()
+        try:
+            if release.exists():
+                if not release.is_file() or release.stat().st_size > 2_000_000:
+                    raise ValueError('Unsafe bundled ECC release manifest')
+                checksums = read_json(release)['files']
+                if not isinstance(checksums, dict):
+                    raise ValueError('Invalid bundled ECC release manifest')
+                for path, data in ((manifest, manifest_bytes), (target, content)):
+                    if checksums.get(path.relative_to(package).as_posix()) != sha256(data).hexdigest():
+                        raise ValueError('Bundled ECC release integrity mismatch')
+            elif ((package.parent.name, package.parent.parent.name) == ('releases', 'mycodexconfig')
+                  or not (package / 'install.py').is_file()):
+                raise ValueError('Missing bundled ECC release manifest')
+            provenance = json.loads(manifest_bytes)
+        except RecursionError as exc:
+            raise ValueError('Bundled ECC manifest exceeds the JSON nesting limit') from exc
+        outputs = provenance.get('outputs') if isinstance(provenance, dict) else None
+        entry = outputs.get(target.name) if isinstance(outputs, dict) else None
+        if not isinstance(entry, dict) or entry.get('sha256') != sha256(content).hexdigest():
+            raise ValueError('Bundled ECC resource integrity mismatch')
+        return content.decode('utf-8')
     def prepare(self, project, contract, plan_reviews=None):
         root = self.root(project)
         native = self.native_status(root)

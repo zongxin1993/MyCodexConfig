@@ -1207,6 +1207,17 @@ class GuardTests(unittest.TestCase):
         self.event('UserPromptSubmit', prompt='resume task')
         self.assertFalse(self.state()['paused'])
 
+    def test_read_only_retrospective_does_not_activate_development(self):
+        self.session = 'fresh-retrospective-session'
+        self.event('SessionStart', source='startup')
+        self.event('UserPromptSubmit', prompt='只读复盘上次工作树切换修复失败的经过')
+        self.assertFalse(self.state()['active'])
+        self.assertEqual(self.event('Stop'), {})
+
+        self.event('UserPromptSubmit', prompt='修复工作树切换的问题')
+        self.assertTrue(self.state()['active'])
+        self.assertEqual(self.state()['phase'], 'planning')
+
     def test_hook_guidance_names_configured_state_dir(self):
         result = self.event('SessionStart', source='resume')
         text = result['hookSpecificOutput']['additionalContext']

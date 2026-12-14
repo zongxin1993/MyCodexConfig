@@ -345,6 +345,77 @@ class InstallerTests(unittest.TestCase):
             self.assertNotEqual(run.returncode, 0)
             self.assertIn('integrity', run.stderr.lower())
 
+    def test_ecc_guides_in_installed_stdio(self):
+        names = ('ecc/search-first.md', 'ecc/brownfield-retrospective.md')
+        with tempfile.TemporaryDirectory() as td:
+            home = self.home(td)
+            release = Path(install.install(home, context7=False)['release'])
+            data = json.loads((release / 'release.json').read_text())['files']
+            for name in (*names, 'ecc/LICENSE', 'ecc/provenance.json'):
+                self.assertEqual(data['resources/' + name],
+                                 hashlib.sha256((release / 'resources' / name).read_bytes()).hexdigest())
+            self.assertTrue((release / 'scripts/evaluate_intent.py').is_file())
+            settings = home / '.config/mycodexconfig/settings.json'
+
+            def rpc(*calls):
+                requests = [{'jsonrpc': '2.0', 'id': i, 'method': 'tools/call',
+                             'params': {'name': name, 'arguments': args}}
+                            for i, (name, args) in enumerate(calls)]
+                run = subprocess.run([sys.executable, '-B', '-m', 'workflow.server', '--settings', str(settings)],
+                                     cwd=release, text=True, capture_output=True, check=True,
+                                     input=''.join(json.dumps(request) + '\n' for request in requests))
+                return [json.loads(line)['result'] for line in run.stdout.splitlines()]
+
+            info, *guides = rpc(('quality_info', {}), *(('quality_resource', {'name': name}) for name in names))
+            self.assertTrue(set(names) <= set(json.loads(info['content'][0]['text'])['resources']))
+            for name, guide in zip(names, guides):
+                self.assertEqual(guide['content'][0]['text'], (ROOT / 'resources' / name).read_text())
+
+            guide = release / 'resources' / names[0]
+            manifest = release / 'resources/ecc/provenance.json'
+            config = home / '.codex/config.toml'
+            self.assertIn('existing-model', config.read_text())
+            self.assertNotIn('chrome-devtools', config.read_text())
+            for path in (guide, manifest):
+                original = path.read_bytes()
+                path.write_bytes(original + b'\n')
+                reply, = rpc(('quality_resource', {'name': names[0]}))
+                self.assertTrue(reply['isError'])
+                path.write_bytes(original)
+            release_manifest = release / 'release.json'
+            original = release_manifest.read_bytes()
+            release_manifest.unlink()
+            reply, = rpc(('quality_resource', {'name': names[0]}))
+            self.assertTrue(reply['isError'])
+            release_manifest.write_text('{"files": []}')
+            reply, = rpc(('quality_resource', {'name': names[0]}))
+            self.assertTrue(reply['isError'])
+            deeply_nested = '[' * 10_000 + 'null' + ']' * 10_000
+            release_manifest.write_text('{"files": ' + deeply_nested + '}')
+            reply, valid = rpc(('quality_resource', {'name': names[0]}), ('quality_info', {}))
+            self.assertTrue(reply['isError'])
+            self.assertIn(names[0], valid['structuredContent']['resources'])
+            release_manifest.write_bytes(original)
+            original_provenance = manifest.read_bytes()
+            for content in ('{"outputs": []}', '{"outputs": {"search-first.md": null}}',
+                            '{"outputs": ' + deeply_nested + '}'):
+                manifest.write_text(content)
+                malformed_release = json.loads(original)
+                malformed_release['files']['resources/ecc/provenance.json'] = hashlib.sha256(
+                    manifest.read_bytes()).hexdigest()
+                release_manifest.write_text(json.dumps(malformed_release))
+                error, valid = rpc(('quality_resource', {'name': names[0]}),
+                                   ('quality_resource', {'name': 'bmad/quick/workflow.md'}))
+                self.assertTrue(error['isError'])
+                self.assertTrue(valid['structuredContent']['content'])
+            manifest.write_bytes(original_provenance)
+            release_manifest.write_bytes(original)
+            guide.unlink()
+            guide.symlink_to(ROOT / 'resources' / names[0])
+            for logical_name in (names[0], 'ecc/LICENSE', 'ecc/../provenance.json'):
+                reply, = rpc(('quality_resource', {'name': logical_name}))
+                self.assertTrue(reply['isError'], logical_name)
+
     def test_bmad_public_resources_are_available_without_opencode(self):
         from workflow.runtime import Runtime
         runtime = Runtime({'projects': []})

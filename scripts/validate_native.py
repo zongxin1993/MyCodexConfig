@@ -149,21 +149,35 @@ def assert_identities(worker, reviewer, repair):
     if repair != worker: raise RuntimeError('Repair did not resume the same worker')
 
 
-def call(home, root, evidence, name, prompt, session=None, readonly=False, isolated_auth=True):
+def staging_env(home, *, isolate_user=False):
+    env = {**os.environ, 'CODEX_HOME': str(home / '.codex')}
+    for key in ('OPENAI_API_KEY', 'CODEX_API_KEY'):
+        env.pop(key, None)
+    if isolate_user:
+        env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / '.config'),
+                   XDG_DATA_HOME=str(home / '.local/share'), XDG_STATE_HOME=str(home / '.local/state'),
+                   XDG_CACHE_HOME=str(home / '.cache'))
+    return env
+
+
+def call(home, root, evidence, name, prompt, session=None, readonly=False, isolated_auth=True,
+         permission_config=None):
     if not isolated_auth: raise ValueError('Real model validation requires isolated file auth')
     home = staging_home(home)
     before = source_hashes(root) if readonly else None
-    env = os.environ.copy(); env['CODEX_HOME'] = str(home / '.codex')
-    if isolated_auth:
-        for key in ('OPENAI_API_KEY', 'CODEX_API_KEY'):
-            env.pop(key, None)
-    argv = ['codex', 'exec', '-C', str(root), '-s', 'read-only' if readonly else 'workspace-write',
-            '-c', 'model_reasoning_effort="low"']
+    env = staging_env(home, isolate_user=permission_config is not None)
+    argv = ['codex', 'exec', '-C', str(root)]
+    if permission_config is None:
+        argv += ['-s', 'read-only' if readonly else 'workspace-write', '-c', 'model_reasoning_effort="low"']
+    else:
+        argv += ['--ignore-rules']
+        for override in permission_config:
+            argv += ['-c', override]
     config_path = home / '.codex/config.toml'
     config = tomllib.loads(config_path.read_text()) if config_path.exists() else {}
-    if 'context7' in config.get('mcp_servers', {}):
+    if permission_config is None and 'context7' in config.get('mcp_servers', {}):
         argv += ['-c', 'mcp_servers.context7.enabled=false']
-    if isolated_auth: argv += ['-c', 'cli_auth_credentials_store="file"']
+    if permission_config is None and isolated_auth: argv += ['-c', 'cli_auth_credentials_store="file"']
     if session: argv += ['resume', '--json', session, '-']
     else: argv += ['--skip-git-repo-check', '--json', '-']
     path = evidence / (name + '.jsonl')
@@ -181,7 +195,7 @@ def call(home, root, evidence, name, prompt, session=None, readonly=False, isola
                     'messages': messages, 'errors': errors,
                     'actions': [e['item'] for e in events if e.get('type') == 'item.completed'
                                 and e.get('item', {}).get('type') not in ('agent_message', 'reasoning')],
-                    'source_hashes': source_hashes(root),
+                    'source_hashes': source_hashes(root) if permission_config is None else None,
                     'skill_read_receipts': session_skill_reads(home, session_id)}
     (evidence / (name + '.result.json')).write_text(json.dumps(result_value, ensure_ascii=False, indent=2))
     if readonly and before != source_hashes(root): raise RuntimeError('Read-only phase modified source')

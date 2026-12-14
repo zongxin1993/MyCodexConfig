@@ -9,7 +9,7 @@ def schema(props):
     return {'type': 'object', 'properties': props, 'required': list(props), 'additionalProperties': False}
 TOOLS = [
  {'name': 'quality_info', 'description': 'List explicitly registered quality projects; no credentials.', 'inputSchema': schema({})},
- {'name': 'quality_resource', 'description': 'Read a fixed public schema or pinned BMAD bundled resource by its logical name from quality_info. Cannot read arbitrary files or user directories.', 'inputSchema': schema({'name': S})},
+ {'name': 'quality_resource', 'description': 'Read a fixed public schema, example, BMAD resource or ECC guide by its logical name from quality_info. Cannot read arbitrary files or user directories.', 'inputSchema': schema({'name': S})},
  {'name': 'quality_prepare', 'description': 'Read and validate a registered project contract; return exact snapshot and required review kinds. Does not execute commands.', 'inputSchema': schema({'project': S, 'contract': S})},
  {'name': 'quality_gate', 'description': 'Recompute final quality verdict against current bytes, original evidence, and independent review JSON files. Missing/stale/failed checks cannot pass. Read only.', 'inputSchema': schema({'project': S, 'contract': S, 'evidence': S, 'reviews': {'type': 'array', 'items': S}})}]
 TOOLS[2]['inputSchema']['properties']['plan_reviews'] = {'type': 'array', 'items': S}

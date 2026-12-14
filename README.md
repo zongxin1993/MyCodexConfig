@@ -102,6 +102,13 @@ python3 install.py --without-context7
 
 也可以明确要求“使用 `codex-workflow`”。过程中应看到阶段、工作目录、检查结果和缺失证据。技能选择和 MCP 是否可用，需要以当前会话实际调用为准。
 
+## 按需读取 ECC 指南
+
+- 规划新增外部依赖或第三方 MCP 时，先检查项目已有实现与标准库。仍需外部选型时，`codex-quality-planning` 通过现有 Quality MCP 读取 `ecc/search-first.md`。
+- 在新会话输入“只读复盘上次工作树切换修复失败的经过”，可通过 `codex-workflow` 读取 `ecc/brownfield-retrospective.md`。用“只读复盘”开头，Guard 会按现有只读规则处理这轮提问。相同故障有证据表明再次发生时，也可在交付后按需复盘。
+
+发行包随附这两份固定版本的 Markdown。现有 Quality MCP 提供读取入口。来源、校准评测及独立 Desktop 验收见[工程适配器说明](docs/engineering-adapters.md#ecc-guides-and-intent-calibration)。
+
 ## Rust 语义导航与验收证据
 
 - **语义导航**支持已保存 Rust 源文件中的定义、引用和 trait 实现查询。使用 `codex-rust-workflow`，明确工作区、工具链、target 和 features。导航使用离线的只读工作区并禁用 build scripts 和 proc macros。

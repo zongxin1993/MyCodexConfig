@@ -109,7 +109,8 @@ def foreign_config(text, home):
 def payload(ast_grep=None, ocr=None):
     paths = [ROOT / 'tools.py']
     # The activation evaluator is shipped with its existing validation helper.
-    paths.extend(p for name in ('evaluate_workflow.py', 'evaluate_engineering.py', 'check_architecture.py',
+    paths.extend(p for name in ('evaluate_workflow.py', 'evaluate_engineering.py', 'evaluate_intent.py',
+                               'check_architecture.py',
                                'validate_native.py', 'check_cpp_fixture.py',
                                'check_rust_fixture.py', 'check_rust_mutations.py',
                                'check_rust_semantic_evidence.py')

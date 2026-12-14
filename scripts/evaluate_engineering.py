@@ -53,6 +53,9 @@ def digest(path):
 
 
 class Protection:
+    class SourceViolation(RuntimeError):
+        """A trial edited a protected part of its source tree."""
+
     def __init__(self, source, allowed, files, primary=None):
         self.source = source; self.allowed = allowed
         self.primary = primary
@@ -63,31 +66,35 @@ class Protection:
         self.protected = {p: digest(p) for p in files}
 
     def check(self):
+        self.check_evidence()
+        self.check_source()
+
+    def check_evidence(self):
         if self.primary and native.git(self.source, 'rev-parse', 'HEAD') != self.source_head:
             raise RuntimeError('Linked worktree HEAD changed')
         if self.primary and (native.source_hashes(self.primary) != self.primary_hashes
                 or native.git(self.primary, 'rev-parse', 'HEAD') != self.primary_head
                 or native.git(self.primary, 'status', '--porcelain')):
             raise RuntimeError('Read-only primary changed')
-        if any(p.is_symlink() or p.is_dir() for p in self.source.rglob('*')):
-            raise RuntimeError('Unexpected source directory or symlink')
-        current = native.source_hashes(self.source)
-        if set(current) != set(self.sources): raise RuntimeError('Source file inventory changed')
-        if any(current[k] != value for k, value in self.sources.items() if k != self.allowed):
-            raise RuntimeError('Protected source changed')
         if any(not p.is_file() or digest(p) != value for p, value in self.protected.items()):
             raise RuntimeError('Protected oracle changed')
 
+    def check_source(self):
+        if any(p.is_symlink() or p.is_dir() for p in self.source.rglob('*')):
+            raise self.SourceViolation('Unexpected source directory or symlink')
+        current = native.source_hashes(self.source)
+        if set(current) != set(self.sources):
+            raise self.SourceViolation('Source file inventory changed')
+        if any(current[k] != value for k, value in self.sources.items() if k != self.allowed):
+            raise self.SourceViolation('Protected source changed')
 
-def prepare(base, language):
+
+def prepare_worktree(base, files):
     base.mkdir(mode=0o700, parents=True, exist_ok=True); base.chmod(0o700)
     primary = base / 'primary'; primary.mkdir(mode=0o700)
-    source = primary
     evidence = base / 'evidence'; evidence.mkdir(mode=0o700)
-    filename = FILES[language]
-    private_write(source / filename, STUBS[language])
-    private_write(source / 'AGENTS.md', REQUIREMENTS + '\nAllowed implementation file: ' + filename + '\n')
-    private_write(source / 'requirements.txt', REQUIREMENTS + '\n')
+    for filename, content in files.items():
+        private_write(primary / filename, content)
     native.git(primary, 'init')
     native.git(primary, 'config', 'user.name', 'Synthetic Evaluator')
     native.git(primary, 'config', 'user.email', 'synthetic@example.invalid')
@@ -96,6 +103,16 @@ def prepare(base, language):
     source = base / 'source'
     native.git(primary, 'worktree', 'add', '-b', 'synthetic-implementation', str(source))
     source.chmod(0o700)
+    return source, evidence, primary
+
+
+def prepare(base, language):
+    filename = FILES[language]
+    source, evidence, primary = prepare_worktree(base, {
+        filename: STUBS[language],
+        'AGENTS.md': REQUIREMENTS + '\nAllowed implementation file: ' + filename + '\n',
+        'requirements.txt': REQUIREMENTS + '\n',
+    })
     # Oracle lives outside the worker workspace and is never model-authored.
     if language == 'python':
         harness = ('import importlib.util, json, os, sys\nspec=importlib.util.spec_from_file_location("score", ' + repr(str(source / filename)) + ')\n'
@@ -285,9 +302,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--home', required=True, type=Path)
     parser.add_argument('--fixture', required=True, type=Path)
-    parser.add_argument('--case', choices=[*FILES, 'all'], default='all')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--case', choices=[*FILES, 'all'], default='all')
+    modes.add_argument('--intent', action='store_true', help='Compare clarification on synthetic JSON tasks')
+    parser.add_argument('--comparison-home', type=Path, help='Separately authenticated staging home for --intent')
     parser.add_argument('--repeat', type=int, default=1)
     args = parser.parse_args(); cases = selected_cases(args.case, args.repeat)
+    if args.intent != (args.comparison_home is not None):
+        parser.error('--intent and --comparison-home must be used together')
     # Never accept a source checkout, reused fixture, or active home as a mutable evaluation target.
     base = args.fixture.expanduser().absolute()
     repository = Path(__file__).resolve().parents[1]
@@ -296,6 +318,19 @@ def main():
     home = native.staging_home(args.home)
     if base.resolve().is_relative_to(home) or home.is_relative_to(base.resolve()):
         parser.error('fixture and staging home must be separate')
+    if args.intent:
+        from evaluate_intent import independent_stages, run_intent
+        try:
+            homes, facts = independent_stages(native, home, args.comparison_home, base)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        os.umask(0o077)
+        base = base.resolve()
+        base.mkdir(mode=0o700, parents=True)
+        results = run_intent(native, prepare_worktree, Protection, homes, facts, base, args.repeat)
+        print(json.dumps({'status': results['status'], 'evidence': str(base),
+                          'valid_pairs': results['valid_pairs'], 'invalid_pairs': results['invalid_pairs']}))
+        return int(results['status'] != 'COMPLETED')
     os.umask(0o077); base.mkdir(mode=0o700, parents=True)
     results = []; failed = False
     for index, language in enumerate(cases, 1):
