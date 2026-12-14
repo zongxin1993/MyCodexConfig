@@ -55,6 +55,7 @@ APPROVE = re.compile(r'(?:批准计划|approve plan) ([0-9a-f]{64})')
 RESUME = re.compile(r'^(?:恢复(?:任务|开发|执行|工作)?|继续(?:任务|开发|执行|工作)?|resume(?: task| development| work)?)[。.!]?$')
 SPAWN_TOOLS = ('spawn_agent', 'Agent', 'functions.spawn_agent', 'collaborationspawn_agent')
 SHELL_TOOLS = ('Bash', 'exec_command', 'functions.exec_command')
+FILE_WRITE_TOOLS = ('apply_patch', 'Edit', 'Write')
 MCP_TOOL = 'mcp__quality__quality_info'
 WORKFLOW_SKILL = Path('skills/codex-workflow/SKILL.md')
 RECEIPT_KEYS = {'kind', 'subject', 'verdict', 'findings', 'closed', 'request'}
@@ -94,18 +95,24 @@ def codex_home(directory):
     return None
 
 
-def read_artifact(path):
+@contextmanager
+def open_regular_artifact(path):
     fd = os.open(safe(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise ValueError('State/artifact is not a regular file')
-        if info.st_size > MAX_BYTES:
-            raise ValueError('State/artifact too large')
         with os.fdopen(fd, 'rb', closefd=False) as stream:
-            raw = stream.read(MAX_BYTES + 1)
+            yield stream, info
     finally:
         os.close(fd)
+
+
+def read_artifact(path):
+    with open_regular_artifact(path) as (stream, info):
+        if info.st_size > MAX_BYTES:
+            raise ValueError('State/artifact too large')
+        raw = stream.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:
         raise ValueError('State/artifact too large')
     return raw
@@ -453,7 +460,7 @@ def guard_python(executable):
     return resolved is not None and Path(resolved).resolve() == Path(sys.executable).resolve()
 
 
-def read_only_command(command):
+def read_only_command(command, *, allow_workflow_setup=True):
     # A conservative convenience classifier, not arbitrary shell semantic analysis.
     segments = commands(command)
     if segments is None: return False
@@ -473,9 +480,12 @@ def read_only_command(command):
             if args and args[0] in ('status', 'diff', 'log', 'show', 'rev-parse', 'rev-list', 'ls-files', 'ls-tree'): continue
             if args in (['remote', '-v'], ['remote', '--verbose']): continue
             if args[:2] == ['worktree', 'list']: continue
-            if args[:2] == ['worktree', 'add'] and not any(x.startswith('--') and x not in ('--detach',) for x in args[2:]): continue
+            if (allow_workflow_setup and args[:2] == ['worktree', 'add']
+                    and not any(x.startswith('--') and x not in ('--detach',) for x in args[2:])):
+                continue
         # Own helper performs its own validation; do not bless arbitrary Python.
-        if cmd.startswith('python') and len(part) >= 3 and Path(part[1]).resolve() == Path(__file__).resolve():
+        if (allow_workflow_setup and cmd.startswith('python') and len(part) >= 3
+                and Path(part[1]).resolve() == Path(__file__).resolve()):
             if any(x in part[2:] for x in ('status', 'plan', 'bind', 'check', 'mcp-missing', 'review-request')): continue
         return False
     return True
@@ -675,30 +685,44 @@ def response_object(response):
     return response if isinstance(response, dict) else {}
 
 
-def child_task_path(state, event, directory):
+def native_session_metadata(directory, transcript, session):
     home = codex_home(directory)
-    transcript = event.get('agent_transcript_path') or event.get('transcript_path')
-    if not home or not isinstance(transcript, str): return None
+    if not home or not isinstance(transcript, str):
+        return None
     try:
         root = safe(home / 'sessions').resolve(strict=True)
         candidate = safe(transcript).resolve(strict=True)
-        if (root not in candidate.parents or not candidate.is_file()
-                or not candidate.name.endswith('-' + event['agent_id'] + '.jsonl')):
+        if root not in candidate.parents or not candidate.name.endswith('-' + session + '.jsonl'):
             return None
-        with candidate.open('rb') as stream:
-            limit = 65536
+        limit = 65536
+        with open_regular_artifact(candidate) as (stream, _):
             header = stream.readline(limit + 1)
-        if len(header) > limit: return None
+        if len(header) > limit:
+            return None
         item = decode_json(header)
-        meta = item['payload']
+        if (isinstance(item, dict) and item.get('type') == 'session_meta'
+                and isinstance(meta := item.get('payload'), dict)
+                and meta.get('id') == session):
+            return meta
+    except (OSError, ValueError, TypeError):
+        pass
+    return None
+
+
+def child_task_path(state, event, directory):
+    transcript = event.get('agent_transcript_path') or event.get('transcript_path')
+    meta = native_session_metadata(directory, transcript, event['agent_id'])
+    if meta is None:
+        return None
+    try:
         spawn = meta['source']['subagent']['thread_spawn']
         path = meta['agent_path']
-        if (item['type'] == 'session_meta' and meta['id'] == event['agent_id']
-                and meta['parent_thread_id'] == spawn['parent_thread_id'] == state['session']
+        if (meta['parent_thread_id'] == spawn['parent_thread_id'] == state['session']
                 and spawn['depth'] == 1 and spawn['agent_path'] == path
                 and re.fullmatch(r'/root/mycodex_review_[0-9a-f]{32}', path)):
             return path
-    except (OSError, ValueError, KeyError, TypeError): pass
+    except (KeyError, TypeError):
+        pass
     return None
 
 
@@ -833,20 +857,65 @@ def stop(state, store):
     return {'decision': 'block', 'reason': RECOVERY_HEADER + details + RECOVERY_FOOTER}
 
 
+def handoff_parent(store, event, fact):
+    meta = native_session_metadata(store.directory, event.get('transcript_path'), store.session)
+    if (meta is None or meta.get('session_id', store.session) != store.session
+            or meta.get('forked_from_id') == store.session):
+        return None
+    try:
+        cwd = Path(meta['cwd'])
+        if not cwd.is_absolute() or safe(cwd).resolve(strict=True) != safe(event['cwd']).resolve(strict=True):
+            return None
+        parent = Store(store.directory, meta.get('forked_from_id')).read()
+        if parent.get('common') == fact['common'] and type(parent.get('paused', False)) is bool:
+            return parent
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def initialize_session(store, event):
+    source = event.get('source')
+    if source not in ('startup', 'fork', 'resume'):
+        return
+    try:
+        fact = identity(event['cwd'])
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return
+
+    active = paused = False
+    if source != 'startup':
+        if not fact['isolated']:
+            return
+        parent = handoff_parent(store, event, fact)
+        if source == 'resume' and parent is None:
+            return
+        # A new linked fork may be continuing work even if its parent cannot
+        # be read. Start with a fresh gate in that case.
+        paused = parent is not None and parent.get('paused', False)
+        active = parent is None or parent['active'] or paused
+
+    phase = 'idle'
+    if active:
+        phase = 'paused' if paused else 'planning'
+    initial = {'version': VERSION, 'session': store.session, 'origin': fact['root'], 'common': fact['common'],
+               'active': active, 'phase': phase, 'agents': {}, 'reviews': [], 'attempts': 0}
+    if paused:
+        initial.update(paused=True, handoff_requires_resume=True)
+    with store.locked() as existing:
+        if existing is None:
+            atomic(store.path, initial)
+
+
 def hook(event, directory):
     name = event.get('hook_event_name')
     session = event.get('session_id')
     store = Store(directory, session)
     if name in ('PreToolUse', 'PostToolUse') and status_query(event, store):
         return {}
-    if name == 'SessionStart' and not store.path.exists() and event.get('source') == 'startup':
-        try: fact = identity(event['cwd'])
-        except (ValueError, OSError, subprocess.SubprocessError): return {}
-        with store.locked() as existing:
-            if existing is None:
-                atomic(store.path, {'version': VERSION, 'session': session, 'origin': fact['root'], 'common': fact['common'],
-                                    'active': False, 'phase': 'idle', 'agents': {}, 'reviews': [], 'attempts': 0})
-    # Existing sessions with no new guard startup stay untouched.
+    if name == 'SessionStart' and not store.path.exists():
+        initialize_session(store, event)
+    # Untracked sessions without a supported start event stay untouched.
     if not store.path.exists(): return {}
     with store.locked() as state:
         event_root = valid_root(state, event['cwd'])
@@ -866,6 +935,7 @@ def hook(event, directory):
             if state.get('paused'):
                 if not resume: return {}
                 state['paused'] = False
+                state.pop('handoff_requires_resume', None)
                 state['phase'] = 'planning'
             if resume:
                 reset_recovery(state)
@@ -887,6 +957,11 @@ def hook(event, directory):
                     state['approval_basis'] = digest(prompt)
                     state['approved'] = approval[1]
             return context(name, base_context(state, directory)) if state['active'] else {}
+        if name == 'PreToolUse' and state.get('handoff_requires_resume'):
+            tool = event.get('tool_name')
+            if tool in FILE_WRITE_TOOLS or (tool in SHELL_TOOLS and not read_only_command(
+                    shell_command(event.get('tool_input')), allow_workflow_setup=False)):
+                return deny('Handoff inherited a paused task; wait for direct user resume before writing')
         if not state['active'] or state.get('paused'): return {}
         if name == 'PreToolUse':
             tool = event.get('tool_name', '')
@@ -907,7 +982,7 @@ def hook(event, directory):
                 return {}
             if tool in SHELL_TOOLS and read_only_command(shell_command(inp)): return {}
             effective = inp.get('workdir', inp.get('cwd', event['cwd']))
-            file_write = tool in ('apply_patch', 'Edit', 'Write')
+            file_write = tool in FILE_WRITE_TOOLS
             file_root = None
             if file_write:
                 remote = event.get('tool_target_is_remote')

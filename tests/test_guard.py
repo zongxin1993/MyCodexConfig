@@ -119,7 +119,8 @@ class GuardTests(unittest.TestCase):
             transcript.parent.mkdir(parents=True, exist_ok=True)
             task_path = '/root/' + req['task_name']
             transcript.write_text(json.dumps({'type': 'session_meta', 'payload': {
-                'id': agent, 'agent_path': task_path, 'parent_thread_id': self.session, 'source': {
+                'id': agent, 'session_id': self.session, 'agent_path': task_path, 'parent_thread_id': self.session,
+                'source': {
                     'subagent': {'thread_spawn': {'parent_thread_id': self.session,
                                                   'depth': 1, 'agent_path': task_path}}}}}) + '\n')
             child['transcript_path'] = str(transcript)
@@ -1424,6 +1425,149 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(self.event('SessionStart', source='resume'), {})
         self.assertEqual(self.patch(), {})
         self.assertFalse(g.Store(self.states, self.session).path.exists())
+
+    def handoff_transcript(self, target='handoff-target', **overrides):
+        folder = self.base / '.codex/sessions'
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f'rollout-fixture-{target}.jsonl'
+        meta = {'id': target, 'session_id': target, 'cwd': str(self.wt),
+                'forked_from_id': self.session, **overrides}
+        path.write_text(json.dumps({'type': 'session_meta', 'payload': meta}) + '\n')
+        return path
+
+    def handoff_start(self, transcript, *, source='fork', session='handoff-target', cwd=None):
+        return self.event('SessionStart', session_id=session, cwd=str(cwd or self.wt),
+                          source=source, transcript_path=str(transcript) if transcript else None)
+
+    def test_handoff_fork_starts_fresh_gate_without_copying_source_evidence(self):
+        self.prepare()
+        self.action('check')
+        self.review('code')
+        self.assertEqual(self.action('status')['missing'], [])
+        parent = g.Store(self.states, self.session)
+        original = parent.path.read_bytes()
+        plan_hash = self.state()['plan']['hash']
+        transcript = self.handoff_transcript()
+        hook_event = {'hook_event_name': 'SessionStart', 'session_id': 'handoff-target',
+                      'cwd': str(self.wt), 'source': 'fork', 'transcript_path': str(transcript)}
+        result = subprocess.run([sys.executable, '-B', '-m', 'workflow.guard', 'hook',
+                                 '--state-dir', str(self.states)], input=json.dumps(hook_event),
+                                capture_output=True, text=True, check=True, timeout=5)
+        receipt = json.loads(result.stdout)['hookSpecificOutput']['additionalContext']
+        self.assertIn('--session handoff-target', receipt)
+        self.assertIn('phase: planning', receipt)
+        self.session = 'handoff-target'
+        state = self.state()
+        self.assertEqual(state['origin'], str(self.wt))
+        self.assertEqual(state['common'], str(self.root / '.git'))
+        self.assertTrue(state['active'])
+        self.assertEqual(state['reviews'], [])
+        self.assertEqual(state['agents'], {})
+        self.assertEqual(state['attempts'], 0)
+        for key in ('worktree', 'plan', 'approved', 'approval_basis', 'test', 'review_request', 'mcp', 'skill_read'):
+            self.assertNotIn(key, state)
+        self.event('UserPromptSubmit', prompt='approve plan ' + plan_hash, cwd=str(self.wt))
+        self.assertNotIn('approved', self.state())
+        self.assertIn('direct user approval', self.file_denial(self.patch()))
+        self.action('bind')
+        self.assertEqual(self.file_patch('*** Add File: .quality/probe.md', '+plan', cwd=str(self.wt)), {})
+        self.assertEqual(parent.path.read_bytes(), original)
+
+    def test_handoff_fork_from_idle_stays_idle_and_redelivery_preserves_target(self):
+        self.session = 'idle-source'
+        self.event('SessionStart', source='startup')
+        transcript = self.handoff_transcript()
+        self.handoff_start(transcript)
+        self.session = 'handoff-target'
+        self.assertEqual(self.state()['phase'], 'idle')
+        self.assertFalse(self.state()['active'])
+        self.event('UserPromptSubmit', prompt='Fix a fixture', cwd=str(self.wt))
+        self.action('bind')
+        for source in ('resume', 'fork'):
+            self.handoff_start(transcript, source=source)
+        self.assertEqual(self.state()['phase'], 'planning')
+        self.assertEqual(self.state()['worktree'], str(self.wt))
+
+    def test_handoff_fork_inherits_pause_and_blocks_writes_until_direct_resume(self):
+        self.event('Interrupt')
+        self.assertEqual(self.patch(), {})
+        transcript = self.handoff_transcript()
+        self.handoff_start(transcript)
+        self.session = 'handoff-target'
+        self.assertEqual(self.state()['phase'], 'paused')
+        self.file_denial(self.patch())
+        self.file_denial(self.file_patch('*** Add File: .quality/probe.md', '+plan', cwd=str(self.wt)))
+        executable = str(Path(g.__file__).resolve())
+        helper = f'{sys.executable} {executable} --state-dir {self.states} --session {self.session}'
+        commands = ('touch file', 'git worktree add --detach fixture', helper + ' bind')
+        for command in commands:
+            with self.subTest(command=command):
+                self.file_denial(self.event('PreToolUse', tool_name='Bash', tool_input={'command': command}))
+        for command in ('cat code.py', 'git worktree list', helper + ' status'):
+            with self.subTest(command=command):
+                self.assertEqual(self.event('PreToolUse', tool_name='Bash', tool_input={'command': command}), {})
+        self.event('UserPromptSubmit', prompt='Please continue when ready')
+        self.assertEqual(self.state()['phase'], 'paused')
+        self.event('UserPromptSubmit', prompt='resume task')
+        self.assertIn('direct user approval', self.file_denial(self.patch()))
+        self.assertEqual(self.event('PreToolUse', tool_name='Bash',
+                                    tool_input={'command': 'git worktree add --detach fixture'}), {})
+
+    def test_handoff_resume_recovers_only_proven_linked_fork(self):
+        transcript = self.handoff_transcript()
+        self.assertEqual(self.handoff_start(transcript, source='resume', cwd=self.root), {})
+        self.assertEqual(self.handoff_start(None, source='resume'), {})
+        self.assertEqual(self.handoff_start(transcript, source='compact'), {})
+        self.assertIn('phase: planning',
+                      self.handoff_start(transcript, source='resume')['hookSpecificOutput']['additionalContext'])
+        self.session = 'handoff-target'
+        self.assertTrue(self.state()['active'])
+        self.file_denial(self.patch())
+
+    def test_handoff_unverified_lineage_never_imports_idle_or_paused(self):
+        self.session = 'idle-source'
+        self.event('SessionStart', source='startup')
+        foreign = self.base / 'foreign'; foreign.mkdir()
+        self.git(foreign, 'init', '-q')
+        self.event('SessionStart', source='startup', session_id='foreign-source', cwd=str(foreign))
+        cases = (
+            ('wrong-id', {'id': 'wrong'}),
+            ('wrong-session-id', {'session_id': 'wrong'}),
+            ('wrong-cwd', {'cwd': str(self.root)}),
+            ('self-parent', {'forked_from_id': 'self-parent'}),
+            ('other-repo', {'forked_from_id': 'foreign-source'}),
+            ('unknown-parent', {'forked_from_id': 'missing-source'}),
+            ('invalid-parent', {'forked_from_id': []}),
+            ('oversized', {'unused': 'x' * 66000}),
+            ('symlink', {}),
+            ('fifo', {}),
+            ('outside', {}),
+            ('missing', {}),
+        )
+        for target, metadata in cases:
+            with self.subTest(target=target):
+                transcript = self.handoff_transcript(target, **metadata)
+                if target in ('symlink', 'fifo', 'outside', 'missing'):
+                    header = transcript.read_bytes()
+                    transcript.unlink()
+                    if target == 'symlink':
+                        real = transcript.parent / 'real' / transcript.name
+                        real.parent.mkdir()
+                        real.write_bytes(header)
+                        transcript.symlink_to(real)
+                    if target == 'fifo':
+                        os.mkfifo(transcript)
+                    if target == 'outside':
+                        transcript = self.base / f'rollout-{target}.jsonl'
+                        transcript.write_bytes(header)
+                self.assertEqual(self.handoff_start(transcript, source='resume', session=target), {})
+                self.handoff_start(transcript, session=target)
+                state = g.Store(self.states, target).read()
+                self.assertTrue(state['active'])
+                self.assertEqual(state['phase'], 'planning')
+                self.assertFalse(state.get('paused'))
+        self.assertEqual(self.handoff_start(None, cwd=self.root), {})
+        self.assertEqual(self.handoff_start(None, cwd=self.base), {})
 
     def test_readonly_prompt_does_not_activate_and_state_isolated(self):
         self.session = 'readonly-session'; self.event('SessionStart', source='startup')
