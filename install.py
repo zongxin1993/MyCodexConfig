@@ -110,7 +110,7 @@ def payload(ast_grep=None, ocr=None):
     paths = [ROOT / 'tools.py']
     # The activation evaluator is shipped with its existing validation helper.
     paths.extend(p for name in ('evaluate_workflow.py', 'evaluate_engineering.py', 'evaluate_intent.py',
-                               'check_architecture.py',
+                               'check_architecture.py', 'check_acceptance_clauses.py',
                                'validate_native.py', 'check_cpp_fixture.py',
                                'check_rust_fixture.py', 'check_rust_mutations.py',
                                'check_rust_semantic_evidence.py')
