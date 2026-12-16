@@ -1,0 +1,23 @@
+description: MyCodexConfig workflow A/B — plain Codex vs Codex with MCC skills (real lane; needs bridge + EVAL_MODEL)
+providers:
+  - id: file://provider_codex.mjs
+    label: codex-baseline
+    config:
+      variant: baseline
+  - id: file://provider_codex.mjs
+    label: codex-mcc
+    config:
+      variant: mcc
+prompts:
+  - file://prompts.txt
+tests:
+  - vars:
+      task: plan-csv
+  - vars:
+      task: plan-vague
+  - vars:
+      task: review-lens
+defaultTest:
+  assert:
+    - type: python
+      value: file://grade.py

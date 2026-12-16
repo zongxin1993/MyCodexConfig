@@ -1,0 +1,25 @@
+description: MyCodexConfig eval harness smoke (offline deterministic mock; CI push lane)
+providers:
+  - id: file://provider_codex.mjs
+    label: mock-bad
+    config:
+      variant: mock-bad
+      mock: true
+  - id: file://provider_codex.mjs
+    label: mock-good
+    config:
+      variant: mock-good
+      mock: true
+prompts:
+  - file://prompts.txt
+tests:
+  - vars:
+      task: plan-csv
+  - vars:
+      task: plan-vague
+  - vars:
+      task: review-lens
+defaultTest:
+  assert:
+    - type: python
+      value: file://grade.py

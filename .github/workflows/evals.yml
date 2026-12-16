@@ -1,0 +1,72 @@
+name: evals
+on:
+  push:
+    paths: ['evals/**', 'workflow/ears.py', 'skills/**', 'schemas/**']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: 'Model name exposed by the eval endpoint'
+        required: true
+        default: 'qwen3.8-flash-next'
+      strict_delta:
+        description: 'Require MCC mean score to exceed baseline by at least delta'
+        required: false
+        default: '0'
+
+jobs:
+  mock-separation:
+    # Offline lane: deterministic mock agent proves the eval plumbing on every
+    # push. No secrets, no network model calls.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install -g promptfoo
+      - name: Run mock eval lane
+        working-directory: evals
+        env:
+          PROMPTFOO_PYTHON: python3
+          PROMPTFOO_DISABLE_TELEMETRY: '1'
+        run: promptfoo eval -c promptfooconfig.mock.yaml --no-table --no-share -o ../pf-mock.json
+      - name: Good must pass, bad must fail
+        run: python evals/check_separation.py pf-mock.json
+
+  real-ab:
+    # Real lane runs only on dispatch: an OpenAI-compatible endpoint must be
+    # provided via secrets. Advisory regression gate: mcc must not score below
+    # plain codex.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install -g promptfoo @openai/codex
+      - name: Run A/B eval (plain Codex vs MCC skills)
+        working-directory: evals
+        env:
+          PROMPTFOO_PYTHON: python3
+          PROMPTFOO_DISABLE_TELEMETRY: '1'
+          EVAL_MODEL: ${{ inputs.model }}
+          EVAL_BASE_URL: ${{ secrets.EVAL_BASE_URL }}
+          EVAL_BRIDGE_KEY: ${{ secrets.EVAL_BRIDGE_KEY }}
+          EVAL_TASK_TIMEOUT_MS: '900000'
+        run: promptfoo eval -c promptfooconfig.yaml --no-table --no-share -j 1 -o ../pf-ab.json
+      - name: Summarize and gate
+        env:
+          STRICT: ${{ inputs.strict_delta != '0' }}
+        run: |
+          ARGS=""
+          if [ -n "$STRICT" ]; then ARGS="--strict-delta --delta ${{ inputs.strict_delta }}"; fi
+          python evals/check_ab.py pf-ab.json $ARGS | tee ab-summary.txt
+          cat ab-summary.txt >> "$GITHUB_STEP_SUMMARY"

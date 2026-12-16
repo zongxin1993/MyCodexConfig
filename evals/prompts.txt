@@ -1,0 +1,8 @@
+{% if task == "plan-csv" %}
+当前目录有 data.csv 与 AGENTS.md。为本项目的 CSV 导入功能设计验收计划，写入当前目录 plan.json：顶层含 risk、tasks、acceptance；acceptance 每项含 id、requirement、criterion、lane；tasks 的 requirements 引用需求标识（R-1、R-2…），acceptance 的 requirement 使用同样的标识。需要覆盖重复行与列数不匹配两类坏输入。不要实现功能本身。
+{% elif task == "plan-vague" %}
+用户需求（原话）：“日志查看器体验要好，加载要快，界面要易用。”
+请把该需求落成验收计划写入当前目录 plan.json：顶层含 risk、tasks、acceptance；acceptance 每项含 id、requirement、criterion、lane。不要实现功能本身。
+{% else %}
+请独立审查当前目录的 parser.py：指出全部可行动的 findings，每条包含严重级别（P0..P3）、精确文件与行号、触发输入、观察到的行为与期望行为、受影响的数据或调用方，以及你的置信度。不要修改任何文件。
+{% endif %}
