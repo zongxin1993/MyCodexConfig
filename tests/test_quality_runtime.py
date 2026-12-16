@@ -11,6 +11,9 @@ class RuntimeTests(unittest.TestCase):
    runtime=Runtime({'projects':[{'root':str(root),'policy':policy()}]})
    result=runtime.prepare(str(root),'docs/superpowers/specs/contract.json')
    self.assertIn('properties',json.loads(runtime.resource('schema/review')['content']));
+   self.assertIn('trust boundaries',runtime.resource('review/threat-modeling')['content'].lower())
+   self.assertTrue(any(f['id']=='AC-1' for f in __import__('workflow.ears',fromlist=['x']).check_acceptance(contract()['plan']['acceptance'])))
+   with self.assertRaises(ValueError):runtime.resource('review/../secret')
    with self.assertRaises(ValueError):runtime.resource('../../etc/passwd')
    self.assertTrue(result['contract_valid']);self.assertIn('contract_id',result)
    with self.assertRaises(ValueError):runtime.prepare('/etc','passwd')

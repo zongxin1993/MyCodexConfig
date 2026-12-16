@@ -11,6 +11,7 @@ from .schema import check
 from .files import safe_quality_dir, atomic_json
 
 ECC_GUIDES = ('search-first.md', 'brownfield-retrospective.md')
+REVIEW_GUIDES = ('threat-modeling.md',)
 
 def read_json(path):
     def reject_constant(value): raise ValueError('Nonfinite JSON number')
@@ -118,6 +119,9 @@ class Runtime:
         resources = {'schema/' + p.name.removesuffix('.schema.json'): p for p in (package / 'schemas').glob('*.schema.json')}
         example = package / 'examples/contract.example.json'
         if example.is_file(): resources['example/contract'] = example
+        for guide in REVIEW_GUIDES:
+            target = package / 'resources' / 'review' / guide
+            if target.is_file(): resources['review/' + guide.removesuffix('.md')] = target
         resources.update({'ecc/' + name: package / 'resources' / 'ecc' / name
                           for name in ECC_GUIDES})
         for mode in ('quick', 'thorough'):
