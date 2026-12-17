@@ -19,6 +19,8 @@ METHODS = {
     "definition": "textDocument/definition",
     "references": "textDocument/references",
     "implementation": "textDocument/implementation",
+    "incoming": "callHierarchy/incomingCalls",
+    "outgoing": "callHierarchy/outgoingCalls",
 }
 
 
@@ -328,3 +330,31 @@ def normalize_locations(result, root, workspace, encoding, source):
                       for path, line, column in sorted(matched)],
         "outside_workspace": outside,
     }
+
+
+def call_hierarchy(analyzer, direction, uri, position):
+    """Symbol-level call adjacency as LSP-style Locations.
+
+    prepareCallHierarchy resolves the symbol at the position (definitions
+    resolve; positions on plain usages may return nothing, so callers probe
+    definitions); the calls then carry `from`/`to` CallHierarchyItems whose
+    selectionRange names the adjacent symbol's definition. Selection ranges
+    stay stable under formatting changes, unlike call-site ranges which shift
+    with any edit to the body.
+    """
+    if direction not in ("incoming", "outgoing"):
+        raise ValueError("Unknown call hierarchy direction")
+    items = analyzer.request("textDocument/prepareCallHierarchy", {
+        "textDocument": {"uri": uri}, "position": position}) or []
+    if not items:
+        return []
+    calls = analyzer.request(METHODS[direction], {"item": items[0]}) or []
+    locations = []
+    for call in calls:
+        data = call.get("data") or {}
+        item = call.get("from") or call.get("to") or data
+        item_uri = item.get("uri")
+        selection = item.get("selectionRange") or item.get("range")
+        if item_uri and selection:
+            locations.append({"uri": item_uri, "range": selection})
+    return locations

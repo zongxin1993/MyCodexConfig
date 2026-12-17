@@ -12,7 +12,7 @@ import time
 import uuid
 
 from .contract import digest
-from .rust_lsp import (Analyzer, AnalyzerError, METHODS, encoded_character, file_lines,
+from .rust_lsp import (Analyzer, AnalyzerError, METHODS, call_hierarchy, encoded_character, file_lines,
                        normalize_locations, process_group_alive, process_kill)
 from .rust_sandbox import (IsolationError, isolated_env, private_name, sandbox_prefix,
                            selector, source_layout, toolchain_bins)
@@ -247,7 +247,11 @@ def navigate(root, workspace_name, directory, features, target, items, timeout, 
                         "line": row["line"], "character": encoded_character(line, row["character"], encoding)}}
                     if row["method"] == "references":
                         params["context"] = {"includeDeclaration": False}
-                    result = analyzer.request(METHODS[row["method"]], params)
+                    if row["method"] in ("incoming", "outgoing"):
+                        result = call_hierarchy(analyzer, row["method"], path.as_uri(),
+                                                params["position"])
+                    else:
+                        result = analyzer.request(METHODS[row["method"]], params)
                     analyzer.wait_until_ready()
                     answers.append(normalize_locations(result, root, workspace, encoding, source))
                     if first_result is None and answers[-1]["locations"]:

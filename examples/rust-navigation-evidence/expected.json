@@ -22,6 +22,20 @@
         "path": "nav-core/src/lib.rs",
         "line": 0,
         "character": 10
+      },
+      {
+        "id": "incoming-dispatch",
+        "method": "incoming",
+        "path": "nav-core/src/lib.rs",
+        "line": 14,
+        "character": 7
+      },
+      {
+        "id": "outgoing-dispatch",
+        "method": "outgoing",
+        "path": "nav-core/src/lib.rs",
+        "line": 14,
+        "character": 7
       }
     ],
     "default": {
@@ -44,6 +58,20 @@
           "nav-adapter/src/lib.rs",
           4,
           16
+        ]
+      ],
+      "incoming-dispatch": [
+        [
+          "nav-app/src/lib.rs",
+          3,
+          7
+        ]
+      ],
+      "outgoing-dispatch": [
+        [
+          "nav-core/src/lib.rs",
+          1,
+          7
         ]
       ]
     },
@@ -72,6 +100,20 @@
           "nav-adapter/src/lib.rs",
           14,
           16
+        ]
+      ],
+      "incoming-dispatch": [
+        [
+          "nav-app/src/lib.rs",
+          3,
+          7
+        ]
+      ],
+      "outgoing-dispatch": [
+        [
+          "nav-core/src/lib.rs",
+          1,
+          7
         ]
       ]
     },

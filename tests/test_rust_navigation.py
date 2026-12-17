@@ -9,6 +9,7 @@ import time
 import unittest
 
 import install
+from workflow import rust_lsp, rust_navigation
 from workflow.snapshot import snapshot
 from workflow.rust_evidence import (
     RustEvidenceError,
@@ -353,3 +354,72 @@ class ProcessGroupReapingTests(unittest.TestCase):
             proc.kill()
             proc.wait()
         self.assertFalse(process_group_alive(proc.pid, grace_seconds=0.0))
+
+
+class CallHierarchyTests(unittest.TestCase):
+    class FakeAnalyzer:
+        def __init__(self, prepared, calls):
+            self.prepared = prepared
+            self.calls = calls
+            self.requested = []
+
+        def request(self, method, params):
+            self.requested.append((method, params))
+            return self.prepared if method == "textDocument/prepareCallHierarchy" else self.calls
+
+    def item(self, name, line):
+        return {"name": name, "kind": 12,
+                "uri": "file:///w/nav-core/src/lib.rs",
+                "range": {"start": {"line": line, "character": 0},
+                          "end": {"line": line + 2, "character": 1}},
+                "selectionRange": {"start": {"line": line, "character": 7},
+                                   "end": {"line": line, "character": 7 + len(name)}}}
+
+    def test_incoming_uses_from_item_selection_range(self):
+        item = self.item("output", 3)
+        analyzer = self.FakeAnalyzer([item], [{"from": item, "fromRanges": []}])
+        result = rust_lsp.call_hierarchy(analyzer, "incoming", "file:///w/a.rs",
+                                         {"line": 14, "character": 7})
+        self.assertEqual(result, [{"uri": item["uri"], "range": item["selectionRange"]}])
+        self.assertEqual([name for name, _ in analyzer.requested],
+                         ["textDocument/prepareCallHierarchy", "callHierarchy/incomingCalls"])
+        self.assertEqual(analyzer.requested[1][1], {"item": item})
+
+    def test_outgoing_uses_to_item_and_data_fallback(self):
+        item = self.item("render", 1)
+        analyzer = self.FakeAnalyzer([item], [{"to": item}])
+        self.assertEqual(rust_lsp.call_hierarchy(analyzer, "outgoing", "file:///w/a.rs",
+                                                 {"line": 14, "character": 7}),
+                         [{"uri": item["uri"], "range": item["selectionRange"]}])
+        legacy = self.FakeAnalyzer([item], [{"data": item}])
+        self.assertEqual(len(rust_lsp.call_hierarchy(legacy, "outgoing", "file:///w/a.rs",
+                                                     {"line": 14, "character": 7})), 1)
+
+    def test_empty_prepare_and_missing_ranges_yield_empty(self):
+        position = {"line": 0, "character": 0}
+        self.assertEqual(rust_lsp.call_hierarchy(self.FakeAnalyzer([], []), "incoming",
+                                                 "file:///w/a.rs", position), [])
+        self.assertEqual(rust_lsp.call_hierarchy(self.FakeAnalyzer(None, None), "incoming",
+                                                 "file:///w/a.rs", position), [])
+        item = self.item("dispatch", 14)
+        self.assertEqual(rust_lsp.call_hierarchy(self.FakeAnalyzer([item], [{}]), "outgoing",
+                                                 "file:///w/a.rs", position), [])
+
+    def test_unknown_direction_is_rejected(self):
+        with self.assertRaises(ValueError):
+            rust_lsp.call_hierarchy(self.FakeAnalyzer([], []), "sideways", "file:///w/a.rs",
+                                    {"line": 0, "character": 0})
+
+    def test_call_hierarchy_methods_pass_batch_query_validation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            workspace = root / "ws"
+            (workspace / "src").mkdir(parents=True)
+            (workspace / "src" / "lib.rs").write_text("pub fn one() {}\n", encoding="utf-8")
+            queries, files = rust_navigation.batch_queries(
+                root, workspace,
+                [{"method": "incoming", "path": "ws/src/lib.rs", "line": 0, "character": 8},
+                 {"method": "outgoing", "path": "ws/src/lib.rs", "line": 0, "character": 8}],
+                lambda base, name: Path(base) / name)
+            self.assertEqual([row["method"] for row, _, _ in queries], ["incoming", "outgoing"])
+            self.assertEqual(len(files), 1)

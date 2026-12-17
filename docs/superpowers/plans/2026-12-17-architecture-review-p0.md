@@ -59,6 +59,21 @@ detection and change-impact closure.
   `test_cli_replay_under_symlinked_root` verified to fail before the fix and
   pass after.
 
+## Follow-ups (2026-12-17, post-P0)
+
+- Gate scope fix: `check_architecture --scope workspace` (rust) keys the graph
+  on workspace members only, tolerating multi-version same-name external
+  packages that made the legacy global-name graph crash on real workspaces
+  (OnlyAlpha: 46 members / 166 edges PASS where the all-package scope raised
+  `Duplicate names`). Legacy default behavior unchanged.
+- P1 shipped: `incoming`/`outgoing` call-hierarchy methods in the rust
+  navigation client (prepareCallHierarchy + rust-analyzer `from`/`to` item
+  payloads, selectionRange-normalized) with frozen expected rows
+  `incoming-dispatch`/`outgoing-dispatch` in the navigation evidence lane
+  (verified against rust-analyzer 1.99.1 under the lane's exact analyzer
+  configuration, default and `nav-adapter/alternate` feature sets). The
+  lexical baseline skips call-hierarchy queries (no regex equivalent).
+
 ## Findings while validating
 
 - Pre-existing limitation, NOT introduced here: `check_architecture
@@ -75,5 +90,6 @@ detection and change-impact closure.
   the root member; expected, disclosed via changed_files.
 - pub regex inventory misses macro-generated and re-exported-through-alias
   names; it is an inventory, not a resolved API.
-- Blast radius is crate-level by design; per-symbol call impact is P1
-  (rust-analyzer callHierarchy).
+- Blast radius from the report is crate-level; per-symbol call impact now
+  exists via navigation `incoming`/`outgoing` queries (see Follow-ups) but is
+  not yet folded into the report JSON (P2 integration candidate).

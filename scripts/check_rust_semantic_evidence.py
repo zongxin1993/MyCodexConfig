@@ -1112,6 +1112,10 @@ def _comparison_lane(root, evidence, warm):
             name = f"{group}-{index + 1}"
             queries = expected["navigation"]["queries"]
             if group == "A":
+                # The lexical baseline only models definition/implementation;
+                # call-hierarchy queries have no regex-level equivalent.
+                queries = [query for query in queries
+                           if query["method"] in ("definition", "implementation")]
                 rows, measurement = _lexical_navigation(source, queries, deadline, logs, name)
             else:
                 answer, rows = _navigate(source, ".", toolchain, [], queries, deadline)
