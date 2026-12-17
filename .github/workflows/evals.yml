@@ -1,7 +1,7 @@
 name: evals
 on:
   push:
-    paths: ['evals/**', 'workflow/ears.py', 'skills/**', 'schemas/**']
+    paths: ['evals/**', 'workflow/ears.py', 'skills/**', 'schemas/**', '.github/workflows/evals.yml']
   pull_request:
   workflow_dispatch:
     inputs:
