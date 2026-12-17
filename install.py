@@ -113,7 +113,8 @@ def payload(ast_grep=None, ocr=None):
                                'check_architecture.py', 'check_acceptance_clauses.py',
                                'validate_native.py', 'check_cpp_fixture.py',
                                'check_rust_fixture.py', 'check_rust_mutations.py',
-                               'check_rust_semantic_evidence.py', 'speckit_bridge.py')
+                               'check_rust_semantic_evidence.py', 'speckit_bridge.py',
+                               'architecture_report.py')
                  if (p := ROOT / 'scripts' / name).is_file())
     for directory in ('workflow', 'schemas', 'examples', 'resources', 'skills'):
         paths.extend(p for p in (ROOT / directory).rglob('*')
