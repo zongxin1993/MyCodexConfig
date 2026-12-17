@@ -34,12 +34,51 @@ def process_kill(process):
     process.wait(timeout=2)
 
 
-def process_group_alive(pid):
+def process_group_members(pid):
+    """Return live (non-zombie) pids in the process group led by pid."""
+    proc = Path("/proc")
+    if proc.is_dir():
+        members = []
+        try:
+            entries = list(proc.iterdir())
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            try:
+                stat = (entry / "stat").read_text(encoding="ascii", errors="replace")
+            except OSError:
+                continue
+            end = stat.rfind(")")
+            fields = stat[end + 2:].split() if end != -1 else []
+            # After the parenthesized comm: state, ppid, pgrp, ...
+            if len(fields) > 2 and fields[0] != "Z" and int(fields[2]) == pid:
+                members.append(int(entry.name))
+        return members
+    # kill(pgid, 0) also succeeds for zombies; without /proc the group is
+    # reported alive and the caller's grace window decides.
     try:
         os.killpg(pid, 0)
     except ProcessLookupError:
-        return False
-    return True
+        return []
+    return [pid]
+
+
+def process_group_alive(pid, grace_seconds=0.5):
+    """True when a non-zombie member of the process group is still running.
+
+    Reparented killed children linger as zombies until a new ancestor reaps
+    them; kill(pgid, 0) succeeds during that window even though cleanup has
+    already succeeded, so zombies never count and a short grace lets an
+    in-flight SIGKILL finish delivering.
+    """
+    deadline = time.monotonic() + max(0.0, grace_seconds)
+    members = process_group_members(pid)
+    while members and time.monotonic() < deadline:
+        time.sleep(0.02)
+        members = process_group_members(pid)
+    return bool(members)
 
 
 def receive_message(stream):

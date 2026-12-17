@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 import install
@@ -304,3 +305,51 @@ class RustNavigationTests(unittest.TestCase):
             (root / "._link").symlink_to(source)
             with self.assertRaisesRegex(ValueError, "Symlink refused"):
                 snapshot(root)
+
+
+class ProcessGroupReapingTests(unittest.TestCase):
+    """Negative-control reaping must not race reparented zombies."""
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "/proc scan required")
+    def test_reaped_group_with_no_members_is_not_alive(self):
+        from workflow.rust_lsp import process_group_alive, process_group_members
+        proc = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+        pid = proc.pid
+        proc.wait()
+        self.assertEqual(process_group_members(pid), [])
+        self.assertFalse(process_group_alive(pid, grace_seconds=0.0))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "/proc scan required")
+    def test_unreaped_zombie_member_is_not_alive(self):
+        # kill(pgid, 0) also succeeds for zombies, which is how the CI runner
+        # reported false leaks after SIGKILLing a bwrap sandbox leader.
+        from workflow.rust_lsp import process_group_alive
+        proc = subprocess.Popen([sys.executable, "-c", "import os; os._exit(0)"],
+                                start_new_session=True)
+        pid = proc.pid
+        deadline = time.monotonic() + 5
+        state = ""
+        while time.monotonic() < deadline:
+            try:
+                stat = Path("/proc/%d/stat" % pid).read_text(errors="replace")
+            except OSError:
+                break
+            state = stat[stat.rfind(")") + 2]
+            if state == "Z":
+                break
+            time.sleep(0.02)
+        self.assertEqual(state, "Z")
+        self.assertFalse(process_group_alive(pid, grace_seconds=0.1))
+        proc.wait()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "/proc scan required")
+    def test_live_group_member_is_alive(self):
+        from workflow.rust_lsp import process_group_alive
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"],
+                                start_new_session=True)
+        try:
+            self.assertTrue(process_group_alive(proc.pid, grace_seconds=0.1))
+        finally:
+            proc.kill()
+            proc.wait()
+        self.assertFalse(process_group_alive(proc.pid, grace_seconds=0.0))
