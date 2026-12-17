@@ -33,7 +33,9 @@ jobs:
         env:
           PROMPTFOO_PYTHON: python3
           PROMPTFOO_DISABLE_TELEMETRY: '1'
-        run: promptfoo eval -c promptfooconfig.mock.yaml --no-table --no-share -o ../pf-mock.json
+        # mock-bad is *expected* to fail its assertions, so promptfoo exits 100
+        # by design; the separation gate below is the actual verdict.
+        run: promptfoo eval -c promptfooconfig.mock.yaml --no-table --no-share -o ../pf-mock.json || true
       - name: Good must pass, bad must fail
         run: python evals/check_separation.py pf-mock.json
 

@@ -68,8 +68,8 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
       - run: sudo apt-get update
-      - run: sudo apt-get install -y bubblewrap
-      - run: rustup toolchain install stable --profile minimal --component rust-analyzer,clippy,rustfmt
+      - run: sudo apt-get install -y bubblewrap ripgrep
+      - run: rustup toolchain install stable --profile minimal --component rust-analyzer,clippy,rustfmt,rust-src
       - run: rustup default stable
       - run: python3.11 scripts/check_rust_semantic_evidence.py --root examples/rust-navigation-evidence --lane "${{ matrix.lane }}"
         env:
