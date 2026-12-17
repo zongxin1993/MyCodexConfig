@@ -1,5 +1,6 @@
 """Deterministic regressions for the architecture review report layer."""
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -181,6 +182,31 @@ class ReportTests(unittest.TestCase):
             report = json.loads(out.read_text(encoding='utf-8'))
             self.assertEqual(report['impact']['changed_nodes'], ['core'])
             self.assertTrue(diagram.read_text(encoding='utf-8').startswith('flowchart TD'))
+
+    @unittest.skipUnless(hasattr(os, 'symlink'), 'requires symlinks')
+    def test_cli_replay_under_symlinked_root(self):
+        # macOS runners hand out /var -> /private/var temp paths; a symlinked
+        # --root must not silently empty the member mapping.
+        with tempfile.TemporaryDirectory() as logs_dir:
+            alias = Path(self._tmp.name) / 'alias'
+            os.symlink(self.root, alias)
+            alias_metadata = json.loads(json.dumps(self.metadata))
+            for package in alias_metadata['packages']:
+                package['manifest_path'] = package['manifest_path'].replace(
+                    str(self.root), str(alias), 1)
+            metadata_path = Path(self._tmp.name) / 'metadata2.json'
+            metadata_path.write_text(json.dumps(alias_metadata), encoding='utf-8')
+            policy_path = Path(self._tmp.name) / 'policy2.json'
+            policy_path.write_text(json.dumps({'forbidden_edges': [['core', 'net']]}),
+                                   encoding='utf-8')
+            out = Path(self._tmp.name) / 'report2.json'
+            code = main(['--root', str(alias), '--policy', str(policy_path),
+                         '--log-dir', logs_dir + '/logs2', '--metadata', str(metadata_path),
+                         '--diff-base', self.base, '--out', str(out)])
+            self.assertEqual(code, 0)
+            report = json.loads(out.read_text(encoding='utf-8'))
+            self.assertEqual(report['impact']['changed_nodes'], ['core'])
+            self.assertTrue(report['public_surface']['items'])
 
     def test_cli_usage_error_is_exit_two(self):
         with tempfile.TemporaryDirectory() as logs_dir:

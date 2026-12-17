@@ -52,6 +52,12 @@ detection and change-impact closure.
   166 edges; cycles `[]`; zero violations; 146 changed files → 14 changed
   members, 39-member blast radius, 0 unmapped files; public surface 3700
   items across 46 crates (largest: runtime 336); mermaid 217 lines.
+- macOS follow-up: the first CI push failed only on macos-latest because
+  `main()` resolved `--root` while member dirs from Cargo manifests kept the
+  unresolved `/var -> /private/var` symlink namespace, silently emptying
+  impact/public-surface. Member dirs are now resolved; regression test
+  `test_cli_replay_under_symlinked_root` verified to fail before the fix and
+  pass after.
 
 ## Findings while validating
 

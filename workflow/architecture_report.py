@@ -327,7 +327,10 @@ def main(argv=None):
             packages = {p['id']: p for p in metadata['packages']}
             member_dirs = {}
             for member_id in metadata['workspace_members']:
-                directory = str(Path(packages[member_id]['manifest_path']).parent)
+                # Resolve symlinks (macOS /var -> /private/var) so member dirs
+                # share root.resolve()'s namespace; otherwise mapping is
+                # silently empty under symlinked workspace paths.
+                directory = str(Path(packages[member_id]['manifest_path']).parent.resolve())
                 if Path(directory).is_relative_to(root):
                     member_dirs[directory] = packages[member_id]['name']
         else:
