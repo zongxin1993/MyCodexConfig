@@ -80,6 +80,35 @@ class GraphRules(unittest.TestCase):
             with self.subTest(metadata=metadata), self.assertRaises(ValueError):
                 self.api.cargo_graph(metadata)
 
+    def test_workspace_graph_tolerates_duplicate_external_names(self):
+        metadata = self.metadata()
+        metadata['packages'] += [
+            {'id': 'log1', 'name': 'log'}, {'id': 'log2', 'name': 'log'},
+            {'id': 'libc', 'name': 'libc'},
+        ]
+        metadata['resolve']['nodes'] += [
+            {'id': 'log1', 'deps': []}, {'id': 'log2', 'deps': []}, {'id': 'libc', 'deps': []},
+        ]
+        metadata['resolve']['nodes'][0]['deps'] += [{'pkg': 'log1'}]
+        metadata['resolve']['nodes'][1]['deps'] += [{'pkg': 'log2'}, {'pkg': 'libc'}]
+        with self.assertRaises(ValueError):
+            self.api.cargo_graph(metadata)  # legacy scope still rejects duplicate names
+        graph, external = self.api.workspace_graph(metadata)
+        self.assertEqual(graph['nodes'], ['core', 'front'])
+        self.assertEqual(graph['edges'], [['front', 'core']])
+        self.assertEqual(graph['scope']['graph_kind'], 'workspace members only')
+        self.assertEqual(external, {'core': 2, 'front': 1})
+
+    def test_workspace_graph_rejects_bad_members_and_targets(self):
+        for metadata in ({**self.metadata(), 'workspace_members': ['f', 'f']},
+                         {**self.metadata(), 'workspace_members': ['f', 'ghost']},
+                         {**self.metadata(), 'packages': [
+                             {'id': 'f', 'name': 'x'}, {'id': 'c', 'name': 'x'}]}):
+            with self.subTest(members=metadata['workspace_members']), self.assertRaises(ValueError):
+                self.api.workspace_graph(metadata)
+        with self.assertRaises(ValueError):
+            self.api.workspace_graph(self.metadata(), ['missing'])
+
     def test_native_runner_retains_failed_timeout_and_empty_logs(self):
         with tempfile.TemporaryDirectory() as td:
             for number, argv in enumerate(([sys.executable, '-c', 'raise SystemExit(7)'],
@@ -225,6 +254,11 @@ class NativeArchitecture(unittest.TestCase):
         forbidden = self.check_graph('rust', source, 'rust-forbidden', 1, ['--feature', 'front/storage'])
         self.assertEqual(forbidden['violations'], [['front', 'storage']])
         self.assertEqual(forbidden['provenance']['manifest_sha256'].keys(), positive['provenance']['manifest_sha256'].keys())
+        scoped = self.check_graph('rust', source, 'rust-workspace-scope', extra=['--scope', 'workspace'])
+        self.assertEqual(scoped['status'], 'PASS')
+        self.assertEqual(scoped['scope']['graph_kind'], 'workspace members only')
+        self.assertIn('external_dependency_counts', scoped['provenance'])
+        self.assertTrue(set(scoped['nodes']).issubset(positive['nodes']))
 
     def test_real_cmake_compile_positive_and_forbidden_edge(self):
         source = self.base / 'cmake'; shutil.copytree(ROOT / 'examples/architecture/cmake', source)

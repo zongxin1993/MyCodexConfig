@@ -15,52 +15,13 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .architecture import cargo_graph, cmake_graph, evaluate, run_native, _digest, _json
+from .architecture import cargo_graph, cmake_graph, evaluate, run_native, workspace_graph, _digest, _json
 
 PUB = re.compile(
     r'^\s*pub\s+(?:(?:unsafe|async|extern|default|auto)\s+)*'
     r'(?P<kind>fn|struct|enum|union|trait|type|const|static|mod|use)\b'
     r'[^=;{(]*?(?P<name>[A-Za-z_][A-Za-z0-9_]*)')
 PUB_USE = re.compile(r'^\s*pub\s+use\s+(?P<target>[^;]+)')
-
-
-def workspace_graph(metadata, targets=None):
-    """Workspace-member-only Cargo graph; member names are unique by Cargo design.
-
-    cargo_graph keys every resolved package by name and rejects duplicates, which
-    real large workspaces violate through multi-version third-party packages. The
-    review graph only needs member-to-member edges; external dependencies become
-    per-member counts (dependents of an external crate never change blast radius).
-    """
-    try:
-        packages = {p['id']: p for p in metadata['packages']}
-        members = metadata['workspace_members']
-        if len(members) != len(set(members)) or any(x not in packages for x in members):
-            raise ValueError('Unknown or duplicate workspace member id')
-        names = {mid: packages[mid]['name'] for mid in members}
-        if len(set(names.values())) != len(names):
-            raise ValueError('Duplicate workspace member names')
-        selected = sorted(targets) if targets else sorted(names.values())
-        if set(selected) - set(names.values()):
-            raise ValueError('Unknown selected workspace member')
-        edges = set()
-        external = {name: set() for name in names.values()}
-        for node in metadata['resolve']['nodes']:
-            if node['id'] not in names:
-                continue
-            source = names[node['id']]
-            for dep in node['deps']:
-                if dep['pkg'] in names:
-                    edges.add((source, names[dep['pkg']]))
-                else:
-                    external[source].add(dep['pkg'])
-        return ({'nodes': sorted(names.values()),
-                 'edges': [list(x) for x in sorted(edges)],
-                 'scope': {'language': 'rust', 'targets': sorted(selected),
-                           'graph_kind': 'workspace members only'}},
-                {name: len(values) for name, values in sorted(external.items())})
-    except (KeyError, TypeError) as exc:
-        raise ValueError('Malformed Cargo workspace graph') from exc
 
 
 def cycles(graph):

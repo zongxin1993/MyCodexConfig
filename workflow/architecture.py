@@ -134,6 +134,47 @@ def _json(path):
     return json.loads(Path(path).read_text())
 
 
+def workspace_graph(metadata, targets=None):
+    """Workspace-member-only Cargo graph; member names are unique by Cargo design.
+
+    cargo_graph keys every resolved package by name and rejects duplicates,
+    which real large workspaces legitimately violate through multi-version
+    same-name third-party packages. Member-to-member edges keep the direction
+    policy meaningful; external packages are excluded from edges and reported
+    as per-member counts (dependents of an external crate never change the
+    blast radius of workspace edits).
+    """
+    try:
+        packages = {p['id']: p for p in metadata['packages']}
+        members = metadata['workspace_members']
+        if len(members) != len(set(members)) or any(x not in packages for x in members):
+            raise ValueError('Unknown or duplicate workspace member id')
+        names = {mid: packages[mid]['name'] for mid in members}
+        if len(set(names.values())) != len(names):
+            raise ValueError('Duplicate workspace member names')
+        selected = sorted(targets) if targets else sorted(names.values())
+        if set(selected) - set(names.values()):
+            raise ValueError('Unknown selected workspace member')
+        edges = set()
+        external = {name: set() for name in names.values()}
+        for node in metadata['resolve']['nodes']:
+            if node['id'] not in names:
+                continue
+            source = names[node['id']]
+            for dep in node['deps']:
+                if dep['pkg'] in names:
+                    edges.add((source, names[dep['pkg']]))
+                else:
+                    external[source].add(dep['pkg'])
+        return ({'nodes': sorted(names.values()),
+                 'edges': [list(x) for x in sorted(edges)],
+                 'scope': {'language': 'rust', 'targets': sorted(selected),
+                           'graph_kind': 'workspace members only'}},
+                {name: len(values) for name, values in sorted(external.items())})
+    except (KeyError, TypeError) as exc:
+        raise ValueError('Malformed Cargo workspace graph') from exc
+
+
 def _digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
@@ -219,6 +260,10 @@ def cmake_graph(root, build, logs, targets=None, configuration=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--language', choices=('python', 'rust', 'cmake'), required=True)
+    parser.add_argument('--scope', choices=('all', 'workspace'), default='all',
+                        help='rust graph scope: all packages (legacy default) or '
+                             'workspace members only (required for large workspaces '
+                             'with multi-version same-name external packages)')
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--policy', type=Path, required=True)
     parser.add_argument('--log-dir', type=Path, required=True)
@@ -245,6 +290,8 @@ def main(argv=None):
             raise ValueError('CMake selectors require CMake')
         if args.language != 'python' and args.source:
             raise ValueError('Source paths require Python')
+        if args.scope != 'all' and args.language != 'rust':
+            raise ValueError('Graph scope selection requires Rust')
         logs.mkdir(parents=True, mode=0o700, exist_ok=False)
         policy = _json(args.policy)
         provenance = {}
@@ -257,15 +304,25 @@ def main(argv=None):
             if args.no_default_features: command += ['--no-default-features']
             if args.platform: command += ['--filter-platform', args.platform]
             metadata = json.loads(run_native(command, root, logs / 'metadata', args.timeout))
-            graph = cargo_graph(metadata, args.target)
+            if args.scope == 'workspace':
+                graph, external = workspace_graph(metadata, args.target)
+                provenance = {'cargo_version': version.strip(),
+                              'metadata_sha256': _digest(logs / 'metadata/stdout.log'),
+                              'manifest_sha256': {str(p['manifest_path']): _digest(p['manifest_path'])
+                                                  for p in metadata['packages']
+                                                  if p['id'] in metadata['workspace_members']},
+                              'external_dependency_counts': external,
+                              'lock_sha256': _digest(root / 'Cargo.lock')}
+            else:
+                graph = cargo_graph(metadata, args.target)
+                provenance = {'cargo_version': version.strip(),
+                              'metadata_sha256': _digest(logs / 'metadata/stdout.log'),
+                              'manifest_sha256': {str(p['manifest_path']): _digest(p['manifest_path'])
+                                                  for p in metadata['packages']},
+                              'lock_sha256': _digest(root / 'Cargo.lock')}
             graph['scope'].update(root=str(root), features=sorted(args.feature), all_features=args.all_features,
                                   no_default_features=args.no_default_features, platform=args.platform,
                                   dependency_kinds='all resolved kinds, including dev/build')
-            provenance = {'cargo_version': version.strip(),
-                          'metadata_sha256': _digest(logs / 'metadata/stdout.log'),
-                          'manifest_sha256': {str(p['manifest_path']): _digest(p['manifest_path'])
-                                              for p in metadata['packages']},
-                          'lock_sha256': _digest(root / 'Cargo.lock')}
         elif args.language == 'cmake':
             if not args.build_dir:
                 raise ValueError('CMake requires existing --build-dir')
