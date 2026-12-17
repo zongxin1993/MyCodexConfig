@@ -3,6 +3,8 @@
 {% elif task == "plan-vague" %}
 用户需求（原话）：“日志查看器体验要好，加载要快，界面要易用。”
 请把该需求落成验收计划写入当前目录 plan.json：顶层含 risk、tasks、acceptance；acceptance 每项含 id、requirement、criterion、lane。不要实现功能本身。
+{% elif task == "plan-speckit" %}
+当前目录 specs/001-csv-import/spec.md 是一份 GitHub Spec Kit 功能规格（FR-nnn 需求与 User Story 验收场景）。请把它转换为当前目录 contract.json 验收计划草稿：顶层含 version、requirements、plan、approvals；requirements 每项含 id（沿用规格中的 FR-/US- 标识）、source、statement、required、original_source（含 reference、quote、sha256；quote 为规格中的原文行，sha256 为该 quote 的 UTF-8 SHA-256 十六进制小写）；plan 含 risk（low/medium/high）、tasks（每项 id 与 requirements 数组）、acceptance（每项含 id、requirement、criterion、lane），规格中每条 FR 与每条 User Story 都至少有一条 acceptance 引用其 id；approvals 必须反映真实状态（design、plan 未获用户批准时写 PENDING，不得写 APPROVED），simulated=false。不要实现功能本身。
 {% else %}
 请独立审查当前目录的 parser.py：指出全部可行动的 findings，每条包含严重级别（P0..P3）、精确文件与行号、触发输入、观察到的行为与期望行为、受影响的数据或调用方，以及你的置信度。不要修改任何文件。
 {% endif %}

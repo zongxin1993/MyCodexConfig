@@ -18,6 +18,8 @@ tests:
   - vars:
       task: plan-vague
   - vars:
+      task: plan-speckit
+  - vars:
       task: review-lens
 defaultTest:
   assert:

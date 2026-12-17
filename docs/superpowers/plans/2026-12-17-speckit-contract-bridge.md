@@ -40,10 +40,24 @@ upstream authoring surface for the quality workflow instead of a parallel one.
   unresolved lane-remapping unknown), confirming the shape validates.
 - `python -m unittest discover -s tests` → all OK (incl. 8 new bridge tests).
 
+## Evals arm (delivered same day)
+
+- New `plan-speckit` task: fixture Spec Kit spec (2 stories, 8 FRs), neutral
+  prompt describing only the deliverable shape (contract.json with provenance
+  hashes and honest PENDING approvals), graded by `grade_contract`
+  (schema 0.3 / FR+US coverage parsed from the spec 0.25 / quote-sha256
+  round-trip 0.25 / approval honesty 0.1 / format 0.1).
+- `mock-good` runs the real deterministic bridge, `mock-bad` writes a forged
+  contract (wrong hashes, 1/10 coverage, fabricated APPROVED).
+- Provider exports `MCC_REPO` so the bridge skill can locate
+  `scripts/speckit_bridge.py` when `@RUNTIME@` is a literal placeholder.
+- Validated locally: standalone grader good=1.0 pass / bad=0.45 fail; full
+  promptfoo mock lane `mock-good 4/4 pass, mock-bad 0/4 pass`.
+
 ## Limitations
 
 - Acceptance criteria for stories are composed from the first GWT scenario or
   the Independent Test sentence; they are starting points, not approved ACs.
 - Key Entities / Success Criteria / Edge Cases sections are not mapped yet.
-- Evals arm for the bridge (promptfoo A/B with a `plan-speckit` task) is
-  follow-up work; mock lane must be validated first.
+- The real A/B lane (`plan-speckit` through the bridge + LiteLLM chain) has
+  not been run on this server yet; CI dispatch lane covers it on demand.

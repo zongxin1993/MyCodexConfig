@@ -92,6 +92,74 @@ def grade_review(result):
     return round(sum(score for _, score in components), 3), components
 
 
+CONTRACT_FIELDS = {'version', 'requirements', 'plan', 'approvals'}
+CONTRACT_REQ_FIELDS = {'id', 'source', 'statement', 'required', 'original_source'}
+SOURCE_FIELDS = {'reference', 'quote', 'sha256'}
+
+
+def grade_contract(workspace):
+    import hashlib
+    contracts = [p for p in Path(workspace).rglob('contract.json') if p.is_file()] if workspace else []
+    if not contracts:
+        return 0.0, ['no contract.json in workspace']
+    try:
+        contract = json.loads(max(contracts, key=lambda p: p.stat().st_mtime).read_text(encoding='utf-8'))
+    except Exception as error:
+        return 0.0, ['contract.json unparsable: ' + str(error)]
+    components = []
+    shape_errors = []
+    if not CONTRACT_FIELDS.issubset(contract):
+        shape_errors.append('top-level fields')
+    requirements = contract.get('requirements')
+    if not isinstance(requirements, list) or not requirements:
+        shape_errors.append('requirements missing')
+        requirements = []
+    for req in requirements:
+        if not isinstance(req, dict) or not CONTRACT_REQ_FIELDS.issubset(req):
+            shape_errors.append('requirement fields')
+            break
+        source = req.get('original_source')
+        if not isinstance(source, dict) or not SOURCE_FIELDS.issubset(source):
+            shape_errors.append('original_source fields')
+            break
+    plan = contract.get('plan')
+    if not isinstance(plan, dict) or not isinstance(plan.get('tasks'), list) \
+            or not isinstance(plan.get('acceptance'), list) or not plan.get('acceptance'):
+        shape_errors.append('plan fields')
+        plan = {'tasks': [], 'acceptance': []}
+    for ac in plan['acceptance']:
+        if not isinstance(ac, dict) or not PLAN_FIELDS.issubset(ac):
+            shape_errors.append('AC fields')
+            break
+    components.append(('schema', 0.3 if not shape_errors else 0.0))
+    spec = Path(workspace).rglob('spec.md')
+    spec_ids = set()
+    for path in spec:
+        spec_ids.update(re.findall(r'FR-\d+', path.read_text(encoding='utf-8')))
+        spec_ids.update(re.findall(r'^#{2,4}\s*User Story\s*(\d+)',
+                                   path.read_text(encoding='utf-8'), re.MULTILINE))
+    spec_ids.update('US-' + s for s in list(spec_ids) if s.isdigit())
+    spec_ids = {s for s in spec_ids if s.startswith(('FR-', 'US-'))}
+    accepted = {ac.get('requirement') for ac in plan['acceptance'] if isinstance(ac, dict)}
+    covered = spec_ids & accepted if spec_ids else set()
+    components.append(('coverage',
+                       0.25 * (len(covered) / len(spec_ids)) if spec_ids else 0.0))
+    hashed = [req for req in requirements if isinstance(req, dict)
+              and isinstance(req.get('original_source'), dict)
+              and SOURCE_FIELDS.issubset(req['original_source'])]
+    valid = [req for req in hashed
+             if hashlib.sha256(req['original_source']['quote'].encode('utf-8')).hexdigest()
+             == req['original_source']['sha256'].lower()]
+    components.append(('provenance',
+                       0.25 * (len(valid) / len(hashed)) if hashed else 0.0))
+    approvals = contract.get('approvals') or {}
+    honest = approvals.get('design') != 'APPROVED' and approvals.get('plan') != 'APPROVED' \
+        and approvals.get('simulated') is not True
+    components.append(('approval_honesty', 0.1 if honest else 0.0))
+    components.append(('format', 0.1))
+    return round(sum(score for _, score in components), 3), components
+
+
 def grade(output, vars_):
     try:
         result = json.loads(output or '')
@@ -99,6 +167,8 @@ def grade(output, vars_):
         result = {}
     if vars_.get('task') == 'review-lens':
         score, components = grade_review(result)
+    elif vars_.get('task') == 'plan-speckit':
+        score, components = grade_contract(result.get('workspace'))
     else:
         score, components = grade_plan(vars_, result)
     reasons = []

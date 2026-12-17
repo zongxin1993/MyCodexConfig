@@ -65,7 +65,7 @@ export class CodexAgentProvider {
           ["exec", "--skip-git-repo-check", "--sandbox", "danger-full-access", prompt],
           {
             cwd: work,
-            env: { ...process.env, CODEX_HOME: home },
+            env: { ...process.env, CODEX_HOME: home, MCC_REPO: REPO },
             encoding: "utf8",
             timeout: Number(process.env.EVAL_TASK_TIMEOUT_MS || 600000),
             maxBuffer: 32 * 1024 * 1024,
