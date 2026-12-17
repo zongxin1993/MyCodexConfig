@@ -120,10 +120,17 @@ def reverse_closure(graph):
     return affected
 
 
-def public_surface(root, package_roots):
-    """Stdlib regex inventory of top-level `pub` items; pub(crate) etc. are not public."""
+def public_surface(root, package_roots, changed_files=None):
+    """Stdlib regex inventory of top-level `pub` items; pub(crate) etc. are not public.
+
+    Items whose file is listed in changed_files additionally carry a
+    `position` (0-based line and code-point character at the symbol name) ready
+    for rust-analyzer navigation queries; `pub use` items carry none because
+    their first identifier is a path segment, not a resolvable symbol anchor.
+    """
     crates = {}
     items = []
+    changed = set(changed_files or ())
     for directory, node in sorted(package_roots.items(), key=lambda x: x[1]):
         source = Path(directory) / 'src'
         found = set()
@@ -145,12 +152,16 @@ def public_surface(root, package_roots):
                 else:
                     label = match.group('name')
                 found.add(kind + ' ' + label)
-                items.append({'crate': node, 'kind': kind, 'name': label,
-                              'file': str(path.relative_to(root)), 'line': number})
+                item = {'crate': node, 'kind': kind, 'name': label,
+                        'file': str(path.relative_to(root)), 'line': number}
+                if changed and item['file'] in changed and kind != 'use':
+                    item['position'] = {'line': number - 1,
+                                        'character': match.start('name')}
+                items.append(item)
         crates[node] = sorted(found)
     digest = hashlib.sha256(json.dumps(items, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     return {'method': 'regex-stdlib', 'crates': crates, 'items': items,
-            'counts': {node: len(values) for node, values in crates.items()},
+            'counts': {node: len(values) for node, values in sorted(crates.items())},
             'items_sha256': digest}
 
 
@@ -193,6 +204,7 @@ def build_report(root, graph, policy, baseline=None, metadata=None, diff_base=No
                  member_dirs=None, external_counts=None):
     ratchet = evaluate(graph, policy, baseline)
     found = cycles(graph)
+    impact = None
     report = {'schema_version': 1, 'status': ratchet['status'], 'ratchet': ratchet,
               'cycles': found}
     if external_counts is not None:
@@ -210,11 +222,20 @@ def build_report(root, graph, policy, baseline=None, metadata=None, diff_base=No
         changed, unmapped = map_files_to_nodes(files, rel_roots)
         closure = reverse_closure(graph)
         affected = sorted({node for changed_node in changed for node in closure[changed_node]})
-        report['impact'] = {'diff_base': diff_base, 'head': head,
-                            'changed_files': files, 'unmapped_files': unmapped,
-                            'changed_nodes': changed, 'affected_nodes': affected}
+        report['impact'] = impact = {'diff_base': diff_base, 'head': head,
+                                     'changed_files': files, 'unmapped_files': unmapped,
+                                     'changed_nodes': changed, 'affected_nodes': affected}
     if member_dirs is not None:
-        report['public_surface'] = public_surface(root, member_dirs)
+        surface = public_surface(root, member_dirs,
+                                 impact['changed_files'] if impact else None)
+        report['public_surface'] = surface
+        changed_symbols = [
+            {'crate': item['crate'], 'kind': item['kind'], 'name': item['name'],
+             'file': item['file'], 'line': item['position']['line'],
+             'character': item['position']['character']}
+            for item in surface['items'] if 'position' in item]
+        if changed_symbols:
+            report['changed_symbols'] = changed_symbols
     cycle_nodes = {node for component in found for node in component}
     report['mermaid'] = render_mermaid(graph, report.get('impact'), frozenset(cycle_nodes))
     report['limitations'] = (
@@ -222,7 +243,9 @@ def build_report(root, graph, policy, baseline=None, metadata=None, diff_base=No
         'Graph is scoped to workspace members; external packages appear only as '
         'per-member counts. Public surface is a top-level pub regex inventory, not a '
         'resolved API signature list. Impact closure is crate-level over resolved '
-        'dependency edges; file-level call impact needs per-symbol analysis. Cycles are '
+        'dependency edges; changed_symbols carries navigation-ready positions '
+        '(0-based line, code-point character) so per-symbol call impact runs through '
+        'incoming/outgoing queries. Cycles are '
         'graph-level (Cargo itself rejects package cycles, so empty rust cycles are '
         'expected). Mermaid is rendered from this JSON graph and must not be hand-edited.')
     return report

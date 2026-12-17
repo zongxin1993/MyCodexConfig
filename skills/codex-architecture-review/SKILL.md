@@ -12,9 +12,10 @@ Walk the layers in this order and record per layer: findings, the evidence point
 
 1. Workspace: ratchet status, `new_violations` vs `preexisting_violations`, `cycles`.
 2. Change impact (`--diff-base` required): `changed_nodes` plus `affected_nodes` is the declared blast radius; review beyond it only with an evidence-based reason.
-3. Crate boundaries: compare each changed or affected crate's public surface (`public_surface.crates`) against its documented responsibility; new public items without a caller inside the blast radius are abstraction smell, report them, do not silently accept them.
-4. Module/type layers: bounded reads of the affected crates; trait/enum definitions that name consumer-domain concepts inside a general kernel are boundary findings.
-5. Interface and state: signature/error-semantics and state-ownership judgments belong to the reviewer, but each judgment must cite a `file:line` from the inventory or a direct read.
+3. Symbol impact: `changed_symbols` lists changed top-level `pub` symbols with navigation-ready positions (0-based `line`, code-point `character` at the name). For symbols the review hinges on, run `python3 @RUNTIME@/tools.py rust-navigation --root <worktree> --workspace <relative-workspace> --toolchain <absolute-toolchain> --queries '[{"method":"incoming","path":"<file>","line":<line>,"character":<character>}]'` (`outgoing` for what a changed symbol now depends on); results are the adjacent symbols' definition positions — cite them as `file:line`.
+4. Crate boundaries: compare each changed or affected crate's public surface (`public_surface.crates`) against its documented responsibility; new public items without a caller inside the blast radius are abstraction smell, report them, do not silently accept them.
+5. Module/type layers: bounded reads of the affected crates; trait/enum definitions that name consumer-domain concepts inside a general kernel are boundary findings.
+6. Interface and state: signature/error-semantics and state-ownership judgments belong to the reviewer, but each judgment must cite a `file:line` from the inventory or a direct read.
 
 A finding without a citation (report id, node/edge, or file:line) is not reportable. Missing tools or missing metadata are reported as missing verification, never replaced by inference. For OnlyAlpha-style rule sets, dependency direction and layer rules come from the repository policy file, not from taste; where a mechanical clause exists (forbidden edges, README sections, directory whitelist), defer to its result and cite it.
 

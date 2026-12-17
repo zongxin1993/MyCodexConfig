@@ -77,6 +77,21 @@ class PublicSurfaceTests(unittest.TestCase):
             self.assertEqual(surface['counts']['core'], len(surface['crates']['core']))
             self.assertEqual(len(surface['items_sha256']), 64)
 
+    def test_changed_files_gain_navigation_positions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'core' / 'src'
+            source.mkdir(parents=True)
+            (source / 'lib.rs').write_text(self.SOURCE, encoding='utf-8')
+            surface = public_surface(root, {str(root / 'core'): 'core'}, ['core/src/lib.rs'])
+            anchored = {item['name']: item for item in surface['items'] if 'position' in item}
+            self.assertEqual(anchored['alpha']['position'], {'line': 0, 'character': 7})
+            self.assertEqual(anchored['delta']['position'], {'line': 4, 'character': 13})
+            self.assertEqual(anchored['nested']['position'], {'line': 7, 'character': 11})
+            self.assertNotIn('Gamma', anchored)
+            unanchored = public_surface(root, {str(root / 'core'): 'core'})
+            self.assertFalse(any('position' in item for item in unanchored['items']))
+
 
 class MermaidTests(unittest.TestCase):
     def test_render_is_graph_data_with_impact_classes(self):
@@ -156,6 +171,11 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(report['impact']['affected_nodes'], ['net'])
         self.assertTrue(any(item['kind'] == 'fn' and item['name'] == 'new_api'
                             for item in report['public_surface']['items']))
+        self.assertEqual(report['changed_symbols'],
+                         [{'crate': 'core', 'kind': 'fn', 'name': 'core_api',
+                           'file': 'crates/core/src/lib.rs', 'line': 0, 'character': 7},
+                          {'crate': 'core', 'kind': 'fn', 'name': 'new_api',
+                           'file': 'crates/core/src/lib.rs', 'line': 1, 'character': 7}])
         self.assertIn('flowchart TD', report['mermaid'])
         self.assertIn('Advisory report', report['limitations'])
 

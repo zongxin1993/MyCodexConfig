@@ -73,6 +73,12 @@ detection and change-impact closure.
   (verified against rust-analyzer 1.99.1 under the lane's exact analyzer
   configuration, default and `nav-adapter/alternate` feature sets). The
   lexical baseline skips call-hierarchy queries (no regex equivalent).
+- Symbol bridge: reports with impact now carry `changed_symbols` (crate, kind,
+  name, file plus 0-based line and code-point character at the name) for
+  changed files, so per-symbol `incoming` queries run straight from report
+  evidence without re-deriving positions. `pub use` items are excluded (path
+  segments, not resolvable anchors). OnlyAlpha smoke: 685 symbols across 12
+  changed crates, all anchors verified to point at the exact identifier.
 
 ## Findings while validating
 
