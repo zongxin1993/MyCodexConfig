@@ -11,6 +11,8 @@ import subprocess
 import sys
 
 _spec = importlib.util.spec_from_file_location('engineering_native', Path(__file__).with_name('validate_native.py'))
+if _spec is None or _spec.loader is None:
+    raise RuntimeError('Unable to load native evaluator')
 native = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(native)
 

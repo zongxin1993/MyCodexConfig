@@ -85,8 +85,11 @@ def evaluate_plan(root, contract, policy, reviews):
     return {'status': 'BLOCKED' if blockers else 'NEEDS_EVIDENCE' if errors else 'PASS',
             'reasons': blockers + errors, 'contract_id': cid, 'scope': 'Plan readiness only, no implementation/test execution claimed'}
 
-def evaluate_gate(root, contract, policy, evidence, reviews):
+def evaluate_gate(root, contract, policy, evidence, reviews, ledger=None):
     errors = validate_contract(contract, policy)
+    if ledger is not None:
+        from .evidence import validate_ledger_commands
+        errors += validate_ledger_commands(root, ledger)
     if errors: return {'status': 'BLOCKED', 'reasons': errors}
     try:
         errors += validate_evidence(root, contract, policy, evidence)
