@@ -103,3 +103,36 @@ def validate_evidence(root, contract, policy, evidence):
                     errors.extend(validate_rust_lane(root, lane, record))
         except OSError: errors.append('Missing log')
     return errors
+
+
+def validate_ledger_commands(root, ledger):
+    """Validate Adapter command evidence against the current source snapshot."""
+    from .snapshot import snapshot as make_snapshot
+    errors = []
+    try:
+        current = make_snapshot(root)['id']
+    except (OSError, ValueError):
+        return ['Unreadable source snapshot']
+    events = ledger.read()
+    summaries = [e for e in events if e.type == 'turn_completed' and e.task_id]
+    active_summary = summaries[-1] if summaries else None
+    active_ids = {item.get('event_id') for item in (active_summary.payload.get('command_evidence', []) if active_summary else []) if isinstance(item, dict)}
+    commands = [e for e in events if e.type == 'command_finished' and (not active_summary or e.event_id in active_ids)]
+    for event in commands:
+        payload = event.payload
+        if payload.get('evidence_kind') != 'command_result':
+            errors.append('Command evidence missing evidence_kind: ' + event.event_id)
+        if type(payload.get('exit_code')) is not int:
+            errors.append('Command evidence missing integer exit_code: ' + event.event_id)
+        if payload.get('source_snapshot_id') != current:
+            errors.append('Command evidence has stale source snapshot: ' + event.event_id)
+    for event in events:
+        if event is not active_summary:
+            continue
+        listed = {item.get('event_id') for item in event.payload.get('command_evidence', []) if isinstance(item, dict)}
+        actual = {command.event_id for command in commands if command.task_id == event.task_id}
+        if listed != actual:
+            errors.append('Turn summary command evidence mismatch: ' + event.event_id)
+        if event.payload.get('source_snapshot_id') != current:
+            errors.append('Turn summary has stale source snapshot: ' + event.event_id)
+    return errors
