@@ -84,7 +84,7 @@ RESOLVE = re.compile(r'^(?:按(?:照)?.{0,30}(?:建议|计划|方案)[，, ]*)?(
 NEW_TASK = re.compile(r'^\s*(?:新任务|新需求|另一个任务|new task)\s*[:：]\s*\S', re.I)
 PAUSE = re.compile(r'^(?:停止|暂停|取消|stop|pause|cancel)(?:\b|任务|开发|执行|一下|工作|$)', re.I)
 APPROVE = re.compile(r'(?:批准计划|approve plan) ([0-9a-f]{64})')
-RESUME = re.compile(r'^(?:恢复(?:任务|开发|执行|工作)?|继续(?:任务|开发|执行|工作)?|resume(?: task| development| work)?)[。.!]?$')
+RESUME = re.compile(r'^(?:继续修复|执行修复|恢复(?:任务|开发|执行|工作)?|继续(?:任务|开发|执行|工作)?|resume(?: task| development| work)?)[。.!]?$')
 SPAWN_TOOLS = ('spawn_agent', 'Agent', 'functions.spawn_agent', 'collaborationspawn_agent')
 SHELL_TOOLS = ('Bash', 'exec_command', 'functions.exec_command')
 FILE_WRITE_TOOLS = ('apply_patch', 'Edit', 'Write')
@@ -335,7 +335,28 @@ def open_findings(reviews, kind):
     return set(finding_openers(reviews, kind))
 
 
+def legacy_plan(state):
+    return bool(state.get('plan')) and 'grill' not in state['plan']
+
+
+def historical(state):
+    return state['phase'] == 'verified' and legacy_plan(state)
+
+
+def historical_checks(plan):
+    # Only for diagnostics. Never accepted by plan_current or pending.
+    try:
+        manifest = load(plan['checks_file'])
+        if digest({'text': plan_text(plan['file']), 'checks': manifest}) == plan['hash']:
+            return parse_checks(manifest)
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
 def pending(state):
+    if legacy_plan(state):
+        return ['GrillMe: pre-upgrade plan. Start 新任务：<request>, repeat analysis and obtain fresh approval.']
     reasons = []
     if not grillme.current(state, load):
         info = state.get('grill', {})
@@ -345,9 +366,14 @@ def pending(state):
             reasons.append('GrillMe: ask remaining questions ' + ', '.join(info['open']))
         else:
             reasons.append('GrillMe: read references/grillme.md, resolve pending rounds and record with guard grill')
+    return reasons + plan_reasons(state, plan_current(state))
+
+
+def plan_reasons(state, matches):
+    reasons = []
     if not state.get('skill_read'): reasons.append('read codex-workflow SKILL.md completely')
     if not state.get('plan'): reasons.append('record requirements, plan and check commands with guard plan')
-    elif not plan_current(state): reasons.append('plan/check manifest changed; re-record and obtain approval')
+    elif not matches: reasons.append('plan/check manifest changed; re-record and obtain approval')
     if state.get('approved') != state.get('plan', {}).get('hash') or not state.get('approved'): reasons.append('wait for direct user approval naming the current plan hash')
     if state.get('mcp') != 'native':
         reasons.append('quality MCP missing/unverified; expose and invoke quality_info; report degradation')
@@ -419,6 +445,10 @@ def check_log_outcome(test, store, worktree, checks, *, complete):
 
 
 def check_reasons(state, store, sid):
+    return check_evidence(state, store, sid, current_checks(state))
+
+
+def check_evidence(state, store, sid, checks):
     rerun = 'run approved checks on current source using guard check'
     test = state.get('test')
     if not test:
@@ -430,7 +460,8 @@ def check_reasons(state, store, sid):
                   'error': 'check execution did not complete'}.get(test.get('status'), 'incomplete check run')
         reasons.append(rerun + ': ' + detail)
 
-    checks = current_checks(state) if test.get('plan') == state.get('plan', {}).get('hash') else None
+    if test.get('plan') != state.get('plan', {}).get('hash'):
+        checks = None
     if not sid or test.get('source') != sid or checks is None:
         reasons.append(rerun + ': check evidence is stale')
     try:
@@ -452,9 +483,37 @@ def check_reasons(state, store, sid):
     return [f'{command} failed (exit code {code}); {rerun}']
 
 
+def historical_receipt_errors(state):
+    basis = state.get('approval_basis')
+    if not isinstance(basis, str) or not re.fullmatch('[0-9a-f]{64}', basis):
+        return ['historical approval evidence missing or invalid']
+    for review in state['reviews']:
+        if (not isinstance(review, dict) or not RECEIPT_KEYS.issubset(review)
+                or not isinstance(review.get('agent'), str) or not review['agent']
+                or review['agent'] == state['session']):
+            return ['invalid historical independent review receipt']
+        try:
+            validate_review(review)
+        except ValueError as exc:
+            return ['invalid historical review: ' + str(exc)]
+    if not isinstance(state.get('test', {}), dict):
+        return ['invalid historical check receipt']
+    return []
+
+
 def completion_reasons(state, store, sid):
-    reasons = pending(state)
-    check_problems = check_reasons(state, store, sid)
+    if historical(state):
+        errors = historical_receipt_errors(state)
+        if errors:
+            return errors
+        checks = historical_checks(state['plan'])
+        reasons = plan_reasons(state, checks is not None)
+        check_problems = check_evidence(state, store, sid, checks)
+    elif legacy_plan(state):
+        return pending(state)
+    else:
+        reasons = pending(state)
+        check_problems = check_reasons(state, store, sid)
     reasons.extend(check_problems)
     plan = state.get('plan', {}).get('hash')
     test = state.get('test', {})
@@ -686,16 +745,7 @@ def planning_paths(paths, root):
     return all(any(p != a and a in p.parents for a in allowed) for p in paths)
 
 
-def receipt(state, event, store):
-    agent = event.get('agent_id')
-    if agent not in state.get('agents', {}) or agent == state['session']: return
-    dispatched = state['agents'][agent]
-    if event.get('turn_id') != dispatched['child_turn']: return
-    text = event.get('last_assistant_message') or ''
-    lines = text.strip().splitlines()
-    if not lines or not lines[-1].startswith(REVIEW_PREFIX): return
-    value = decode_json(lines[-1][len(REVIEW_PREFIX):])
-    if not isinstance(value, dict) or set(value) != RECEIPT_KEYS: raise ValueError('Invalid reviewer receipt')
+def validate_review(value):
     if value['kind'] not in ('plan', 'code') or value['verdict'] not in ('PASS', 'BLOCKED'): raise ValueError('Invalid verdict')
     for k in ('findings', 'closed'):
         if not isinstance(value[k], list) or len(value[k]) > 100 or any(not isinstance(x, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', x) for x in value[k]):
@@ -708,6 +758,19 @@ def receipt(state, event, store):
             raise ValueError('BLOCKED plan review cannot close findings')
         if set(value['findings']).intersection(value['closed']):
             raise ValueError('A finding cannot be both open and closed in one review')
+
+
+def receipt(state, event, store):
+    agent = event.get('agent_id')
+    if agent not in state.get('agents', {}) or agent == state['session']: return
+    dispatched = state['agents'][agent]
+    if event.get('turn_id') != dispatched['child_turn']: return
+    text = event.get('last_assistant_message') or ''
+    lines = text.strip().splitlines()
+    if not lines or not lines[-1].startswith(REVIEW_PREFIX): return
+    value = decode_json(lines[-1][len(REVIEW_PREFIX):])
+    if not isinstance(value, dict) or set(value) != RECEIPT_KEYS: raise ValueError('Invalid reviewer receipt')
+    validate_review(value)
     expected = state.get('plan', {}).get('hash') if value['kind'] == 'plan' else source_id(state)
     if not plan_current(state) or value['subject'] != expected: raise ValueError('Review has stale subject')
     if value['request'] != dispatched['request'] or value['kind'] != dispatched['kind']: raise ValueError('Review request mismatch')
@@ -863,6 +926,8 @@ def observe_tool(state, event, directory):
 
 
 def pause(state):
+    if state['phase'] == 'verified':
+        state['paused_verified'] = True
     state.update(paused=True, phase='paused')
     test = state.get('test', {})
     if test.get('status') == 'running':
@@ -944,6 +1009,9 @@ def prompt_intent(prompt):
 def stop(state, store):
     sid = current_source(state)
     reasons = completion_reasons(state, store, sid)
+    if historical(state):
+        result = 'BLOCKED: ' + '; '.join(reasons) if reasons else 'evidence intact'
+        return {'systemMessage': '[MyCodexConfig guard] historical verification only: ' + result}
     if not reasons:
         state['phase'] = 'verified'
         reset_recovery(state)
@@ -1023,6 +1091,7 @@ MCC_COMMAND = re.compile(r'(?:(关闭|不使用|启动|启用)[ \t]*mcc|mcc[ \t]
 
 def reset_task(state, store):
     store.archive_reviews(state['reviews'])
+    state.pop('paused_verified', None)
     state.pop('grill', None)
     reset_recovery(state)
     for key in ('plan', 'approved', 'approval_basis', 'test', 'review_request', 'review_identity_unavailable'):
@@ -1092,16 +1161,17 @@ def hook(event, directory):
             intent = prompt_intent(prompt)
             state['turn_readonly'] = intent == 'read'
             resume = RESUME.fullmatch(prompt.strip().lower())
-            if state.get('paused'):
-                if not resume: return {}
+            was_paused = state.get('paused')
+            if was_paused:
+                if not resume and not NEW_TASK.match(prompt): return {}
                 state['paused'] = False
                 state.pop('handoff_requires_resume', None)
-                state['phase'] = 'planning'
+                state['phase'] = 'verified' if state.pop('paused_verified', False) else 'planning'
             if resume:
                 reset_recovery(state)
             if grillme.answer(state, event):
                 return context(name, 'GrillMe answer recorded. Use status for the receipt and update the round.')
-            development = intent == 'develop'
+            development = intent == 'develop' and not (was_paused and resume)
             if NEW_TASK.match(prompt) or (development and state['phase'] == 'verified'):
                 reset_task(state, store)
             elif not state['active'] and development:
@@ -1113,11 +1183,11 @@ def hook(event, directory):
                     state['approval_basis'] = digest(prompt)
                     state['approved'] = approval[1]
             return context(name, base_context(state, directory)) if state['active'] else {}
-        if name == 'PreToolUse' and state.get('handoff_requires_resume'):
+        if name == 'PreToolUse' and state.get('paused'):
             tool = event.get('tool_name')
             if tool in FILE_WRITE_TOOLS or (tool in SHELL_TOOLS and not read_only_command(
                     shell_command(event.get('tool_input')), allow_workflow_setup=False)):
-                return deny('Handoff inherited a paused task; wait for direct user resume before writing')
+                return deny('Paused task; wait for direct resume or explicit new task before writing')
         # Unknown intent must not confer write authority or reuse a finished task.
         if (name == 'PreToolUse' and not state.get('paused')
                 and (not state['active'] or state['phase'] == 'verified')):
@@ -1184,6 +1254,8 @@ def hook(event, directory):
                     state['phase'] = 'implementation'
             return {}
         if name == 'PostToolUse':
+            if historical(state):
+                return {}
             if event.get('tool_name') in SPAWN_TOOLS:
                 try: observe_launch(state, event, store)
                 except (ValueError, OSError, subprocess.SubprocessError) as exc:
@@ -1239,6 +1311,8 @@ def cli(args):
     with store.locked() as state:
         if not state.get('mcc_enabled', True) or not state['active'] or state.get('paused'):
             raise ValueError('No active, unpaused development task from a user prompt')
+        if historical(state):
+            raise ValueError('Historical verification is read-only. Start 新任务：<request> first.')
         if args.action == 'grill':
             root = valid_root(state, args.root)['root']
             path = safe(Path(root) / args.file).resolve()
@@ -1333,7 +1407,7 @@ def request_review(store, kind):
 
 def status(state, store):
     sid = current_source(state)
-    return {'phase': state['phase'], 'mcc_enabled': state.get('mcc_enabled', True),
+    return {'phase': state['phase'], 'historical': historical(state), 'mcc_enabled': state.get('mcc_enabled', True),
             'grill': {**state.get('grill', {}), 'complete': bool(grillme.current(state, load))},
             'plan_hash': state.get('plan', {}).get('hash'),
             'source': sid, 'missing': completion_reasons(state, store, sid), 'test': state.get('test'),

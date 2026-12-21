@@ -515,6 +515,160 @@ class GuardTests(unittest.TestCase):
         self.assertIn('VERIFIED', str(self.event('Stop')))
         verify()
 
+    def legacy_verified(self):
+        self.prepare()
+        self.action('check')
+        self.review('code')
+        self.event('Stop')
+        with g.Store(self.states, self.session).locked() as state:
+            self.assertEqual(state['phase'], 'verified')
+            del state['grill']
+            plan = state['plan']
+            del plan['grill']
+            old = g.digest({'text': g.plan_text(plan['file']), 'checks': g.load(plan['checks_file'])})
+            plan['hash'] = state['approved'] = state['test']['plan'] = old
+            state['approval_basis'] = g.digest('approve plan ' + old)
+            for review in state['reviews']:
+                review['plan'] = old
+                if review['kind'] == 'plan':
+                    review['subject'] = old
+
+    def test_upgrade_history_is_read_only(self):
+        self.legacy_verified()
+        before = self.state()
+        self.assertEqual(self.action('status')['missing'], [])
+        self.assertIn('historical', self.event('Stop')['systemMessage'])
+        self.assertEqual(before, self.state())
+        self.assertFalse(g.plan_current(before))
+        self.file_denial(self.patch())
+        with self.assertRaises(ValueError):
+            self.action('check')
+        with self.assertRaises(ValueError):
+            g.request_review(g.Store(self.states, self.session), 'plan')
+        self.event('UserPromptSubmit', prompt='上次修改对不对？')
+        self.assertEqual(self.event('Stop'), {})
+        self.event('UserPromptSubmit', prompt='修复代码')
+        self.assertNotIn('approved', self.state())
+        self.assertFalse(self.action('status')['grill']['complete'])
+
+    def test_upgrade_resume_verified(self):
+        self.prepare()
+        self.action('check')
+        self.review('code')
+        self.event('Stop')
+        self.assert_resume_verified()
+
+    def assert_resume_verified(self):
+        before = self.state()
+        for command in ('继续执行', '继续修复', '执行修复'):
+            with self.subTest(command=command):
+                self.event('Interrupt')
+                self.event('UserPromptSubmit', prompt=command)
+                self.assertEqual(self.state()['phase'], 'verified')
+                self.assertEqual(self.state()['plan'], before['plan'])
+                self.assertEqual(self.state()['reviews'], before['reviews'])
+                self.file_denial(self.patch())
+
+    def test_upgrade_resume_legacy(self):
+        self.legacy_verified()
+        self.assert_resume_verified()
+
+    def test_upgrade_guide_read_before_fix(self):
+        self.legacy_verified()
+        with g.Store(self.states, self.session).locked() as state:
+            release = Path(g.__file__).resolve().parents[1]
+            guide = release / g.grillme.GUIDE
+            g.grillme.read_guide(state, release, 'cat ' + str(guide), guide.read_text())
+        self.assertIn('guide', self.state()['grill'])
+        self.assertEqual(self.action('status')['missing'], [])
+        self.assertIn('historical', self.event('Stop')['systemMessage'])
+        self.assertFalse(g.plan_current(self.state()))
+
+    def test_upgrade_damaged_modern_plan(self):
+        self.prepare()
+        self.action('check')
+        self.review('code')
+        self.event('Stop')
+        with g.Store(self.states, self.session).locked() as state:
+            del state['plan']['grill']
+        self.assertTrue(self.action('status')['missing'])
+        self.assertIn('BLOCKED', self.event('Stop')['systemMessage'])
+        with self.assertRaises(ValueError):
+            self.action('check')
+        self.file_denial(self.patch())
+
+    def test_upgrade_broken_receipts(self):
+        self.legacy_verified()
+        original = self.state()
+        for key in ('approval_basis', 'agent', 'closed', 'subject'):
+            with self.subTest(key=key):
+                state = self.state()
+                if key == 'approval_basis':
+                    del state[key]
+                elif key == 'agent':
+                    state['reviews'][-1][key] = self.session
+                else:
+                    del state['reviews'][-1][key]
+                result = g.status(state, g.Store(self.states, self.session))
+                self.assertTrue(result['missing'])
+                self.assertEqual(state['phase'], original['phase'])
+
+    def test_upgrade_changes(self):
+        self.legacy_verified()
+        before = self.state()
+        for file, reason in [(before['plan']['file'], 'manifest changed'),
+                             (before['plan']['checks_file'], 'manifest changed'),
+                             (self.wt / 'code.py', 'stale'),
+                             (before['test']['logs'][0]['file'], 'integrity')]:
+            with self.subTest(file=file):
+                path = Path(file)
+                data = path.read_bytes()
+                path.write_bytes(b'changed')
+                self.assertIn(reason, str(self.action('status')['missing']))
+                self.assertIn('BLOCKED', self.event('Stop')['systemMessage'])
+                self.assertEqual(before, self.state())
+                path.write_bytes(data)
+        with g.Store(self.states, self.session).locked() as state:
+            state['reviews'].pop()
+        self.assertIn('independent code review', str(self.action('status')['missing']))
+
+    def test_upgrade_unfinished(self):
+        self.legacy_verified()
+        with g.Store(self.states, self.session).locked() as state:
+            state['phase'] = 'planning'
+        self.assertIn('fresh approval', str(self.action('status')['missing']))
+        self.blocked_stop()
+
+    def test_upgrade_pause_sequences(self):
+        self.prepare()
+        approved = self.state()['approved']
+        for command in ('继续执行', '继续修复', '执行修复'):
+            with self.subTest(command=command):
+                self.event('Interrupt')
+                self.event('SessionStart', source='resume')
+                self.assertTrue(self.state()['paused'])
+                self.file_denial(self.patch())
+                for text in ('继续修复？', '“执行修复”', '解释继续执行', '> 新任务：修复'):
+                    self.event('UserPromptSubmit', prompt=text)
+                    self.assertTrue(self.state()['paused'])
+                self.event('UserPromptSubmit', prompt=command, is_recovery=True)
+                self.assertTrue(self.state()['paused'])
+                self.event('UserPromptSubmit', prompt=command)
+                self.assertEqual(self.state()['phase'], 'planning')
+                self.assertEqual(self.state()['approved'], approved)
+        self.event('Interrupt')
+        before = self.state()
+        with patch.object(g.Store, 'archive_reviews', side_effect=OSError), self.assertRaises(OSError):
+            self.event('UserPromptSubmit', prompt='新任务：修复')
+        self.assertEqual(before, self.state())
+        self.event('UserPromptSubmit', prompt='新任务：修复')
+        self.assertEqual(self.state()['phase'], 'planning')
+        self.assertFalse(self.state()['paused'])
+        self.assertNotIn('approved', self.state())
+        self.assertNotIn('grill', self.state())
+        self.assertEqual(self.state()['reviews'], [])
+        self.assertTrue(list((self.states / 'review-archive').glob('*.json')))
+
     def test_grill_migration_and_pause(self):
         self.prepare()
         with g.Store(self.states, self.session).locked() as state:
@@ -2033,7 +2187,7 @@ class GuardTests(unittest.TestCase):
 
     def test_handoff_fork_inherits_pause_and_blocks_writes_until_direct_resume(self):
         self.event('Interrupt')
-        self.assertEqual(self.patch(), {})
+        self.file_denial(self.patch())
         transcript = self.handoff_transcript()
         self.handoff_start(transcript)
         self.session = 'handoff-target'
