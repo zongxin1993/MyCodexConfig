@@ -4,9 +4,9 @@ import json
 from pathlib import Path
 import re
 import secrets
-import shlex
 
 from .schema import SCHEMAS, validate
+from .shellreads import commands
 
 GUIDE = Path('skills/codex-workflow/references/grillme.md')
 FIELDS = {'task', 'goal', 'scope', 'sources', 'constraints', 'acceptance', 'failure', 'rounds'}
@@ -20,15 +20,16 @@ def fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+def guide_command(release, command):
+    path = str(release / GUIDE)
+    parts = commands(command, compound=False)
+    return parts in ([['cat', path]], [['rtk', 'read', path]], [['rtk', 'bypass', 'cat', path]])
+
+
 def read_guide(state, release, command, output):
-    path = release / GUIDE
-    try:
-        args = shlex.split(command)
-    except ValueError:
+    if not guide_command(release, command):
         return
-    if args != ['cat', str(path)]:
-        return
-    text = path.read_text().strip()
+    text = (release / GUIDE).read_text().strip()
     if text and (text in output or json.dumps(text, ensure_ascii=False)[1:-1] in output):
         if 'grill' not in state:
             state['grill'] = dict(version=VERSION, task=secrets.token_hex(16), history=[], used=[])

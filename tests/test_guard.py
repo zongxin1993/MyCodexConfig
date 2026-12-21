@@ -685,6 +685,75 @@ class GuardTests(unittest.TestCase):
         self.action('plan')
         self.assertNotIn('approved', self.state())
 
+    def test_rtk_guide_receipt(self):
+        guide = Path(g.__file__).resolve().parents[1] / g.grillme.GUIDE
+        seen = set()
+        for prefix in ('cat', 'rtk read', 'rtk bypass cat'):
+            with self.subTest(prefix=prefix):
+                self.event('UserPromptSubmit', prompt='新任务：修复测试')
+                call = dict(tool_name='exec_command', tool_input={'cmd': f'{prefix} "{guide}"'})
+                self.assertEqual(self.event('PreToolUse', **call), {})
+                self.event('PostToolUse', **call, tool_response={'output': guide.read_text(), 'exit_code': 0})
+                info = self.action('status')['grill']
+                self.assertNotIn(info['task'], seen)
+                seen.add(info['task'])
+                self.assertFalse(info['complete'])
+                with self.assertRaisesRegex(ValueError, 'GrillMe'):
+                    self.action('plan')
+                self.file_denial(self.patch())
+
+    def test_rtk_guide_invalid_reads(self):
+        guide = Path(g.__file__).resolve().parents[1] / g.grillme.GUIDE
+        cmd = f'rtk read {guide}'
+        text = guide.read_text()
+        def post(command, output=text, **extra):
+            self.event('PostToolUse', tool_name='Bash', tool_input={'command': command},
+                       tool_response=output, **extra)
+            self.assertNotIn('grill', self.state())
+        for bad in (cmd + '.bak', cmd + ' file', cmd + ' --head-lines 2', cmd + ' | cat',
+                    cmd + '; pwd', cmd + '\npwd', f'rtk read\n{guide}', 'echo ' + cmd,
+                    'rtk read ' + str(g.grillme.GUIDE), 'rtk bypass ' + cmd):
+            with self.subTest(command=bad):
+                post(bad)
+                self.assertFalse(g.read_only_command(bad))
+        post(cmd, text[:100])
+        post(cmd, {'output': text, 'exit_code': 1})
+        post(cmd, {'output': text, 'isError': True})
+        post(cmd, json.dumps({'output': text, 'exit_code': 1}, ensure_ascii=False))
+        post(cmd, {'error': 'failed', 'output': text})
+        post(cmd, {'output': 'partial', 'metadata': text})
+        post(cmd, {'output': text, 'truncated': True})
+        post(cmd, {'output': text, 'timed_out': True})
+        post(cmd, agent_id='child')
+        self.event('PostToolUse', tool_name='exec_command', tool_input={'cmd': cmd},
+                   tool_response=json.dumps({'exit_code': 0, 'output': text}))
+        self.assertIn('task', self.state()['grill'])
+
+    def test_rtk_guide_text_content(self):
+        guide = Path(g.__file__).resolve().parents[1] / g.grillme.GUIDE
+        self.event('PostToolUse', tool_name='exec_command', tool_input={'cmd': f'rtk read {guide}'},
+                   tool_response={'content': [{'type': 'text', 'text': guide.read_text()}]})
+        self.assertIn('task', self.state()['grill'])
+
+    def test_session_id_query(self):
+        self.blocked_stop()
+        before = self.state()
+        for query in ('会话 id', '会话ID', '当前会话 ID', '本会话\tID', '请问会话编号', 'Session ID', 'current session id'):
+            with self.subTest(query=query):
+                self.event('UserPromptSubmit', prompt=query)
+                self.assertEqual(self.event('Stop'), {})
+                self.assertEqual(self.state(), dict(before, turn_readonly=True))
+                self.file_denial(self.patch())
+        for mixed in ('会话 id，修复问题', '会话ID并修复测试', 'session id, then fix the bug', '新任务：会话 id'):
+            with self.subTest(mixed=mixed):
+                self.assertEqual(g.prompt_intent(mixed), 'develop')
+        self.event('UserPromptSubmit', prompt='修复测试')
+        self.blocked_stop()
+        self.event('Interrupt')
+        self.event('UserPromptSubmit', prompt='会话 id')
+        self.assertTrue(self.state()['paused'])
+        self.file_denial(self.patch())
+
     def test_grill_concurrent_guide_reads_are_session_local(self):
         from concurrent.futures import ThreadPoolExecutor
         path = Path(g.__file__).resolve().parents[1] / g.grillme.GUIDE

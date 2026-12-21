@@ -66,6 +66,8 @@ INTERROGATIVE = re.compile(
 QUESTION = re.compile(
     INTERROGATIVE.pattern + r'|是否|有哪些|能否|到哪|什么|多少|[吗呢么]$|'
     r'([\u3400-\u9fff]{1,2})[不没]\1|(?:进度|进展)\s*(?:了|情况)?$', re.I)
+SESSION_ID_QUERY = re.compile(
+    r'(?:(?:当前|本|这个)?会话[ \t]*(?:id|编号)|(?:current[ \t]+)?session[ \t]+id)[。.]?', re.I)
 STATUS_TOPIC = re.compile(r'进度|进展|\b(?:progress|status)\b', re.I)
 CONDITION = re.compile(
     r'^(?:(?:如果|若|如)?(?:发现|存在|有|出现).+?(?:就|则|的话|(?=请))|必要时|'
@@ -584,6 +586,8 @@ def read_only_command(command, *, allow_workflow_setup=True):
     if segments is None: return False
     for part in segments:
         if not part: continue
+        if part[:2] == ['rtk', 'read']:
+            return grillme.guide_command(Path(__file__).resolve().parents[1], command)
         if part[:2] == ['rtk', 'bypass']: part = part[2:]
         if not part: return False
         cmd = Path(part[0]).name
@@ -900,6 +904,26 @@ def quality_info_ok(response):
             and info.get('registration_only_writes') is True and info.get('tools_read_only') is False)
 
 
+def guide_output(response):
+    # Shell hooks can deliver either raw text or a serialized result object.
+    if isinstance(response, str) and not response.lstrip().startswith(('{', '[')):
+        return response[:MAX_BYTES]
+    payload = response_object(response)
+    if (payload.get('isError') or payload.get('error') or payload.get('exit_code', 0) != 0
+            or payload.get('truncated') or payload.get('timed_out')):
+        return ''
+    for key in ('output', 'stdout', 'aggregated_output', 'text'):
+        if key in payload:
+            value = payload[key]
+            return value[:MAX_BYTES] if isinstance(value, str) else ''
+    content = payload.get('content')
+    if isinstance(content, list) and len(content) == 1:
+        block = content[0]
+        if isinstance(block, dict) and block.get('type') == 'text' and isinstance(block.get('text'), str):
+            return block['text'][:MAX_BYTES]
+    return ''
+
+
 def observe_tool(state, event, directory):
     name = event.get('tool_name', '')
     response = event.get('tool_response')
@@ -909,9 +933,9 @@ def observe_tool(state, event, directory):
         state['mcp'] = 'native' if quality_info_ok(response) else 'unverified'
     command = shell_command(event.get('tool_input', {}))
     release = Path(__file__).resolve().parents[1]
-    failed = isinstance(response, dict) and (response.get('isError') or response.get('exit_code', 0) != 0)
-    if name in SHELL_TOOLS and isinstance(command, str) and not failed and not event.get('agent_id'):
-        grillme.read_guide(state, release, command, text)
+    if (name in SHELL_TOOLS and isinstance(command, str) and not event.get('agent_id')
+            and grillme.GUIDE.name in command):
+        grillme.read_guide(state, release, command, guide_output(response))
     relative = WORKFLOW_SKILL
     skill = release / relative
     allowed = [skill, Path.home() / '.codex' / relative]
@@ -973,7 +997,7 @@ def prompt_intent(prompt):
     text = REQUEST_PREFIX.sub('', development_text(prompt).strip())
     if NEW_TASK.match(prompt):
         return 'develop'
-    if READ_ONLY_SCOPE.match(text):
+    if READ_ONLY_SCOPE.match(text) or SESSION_ID_QUERY.fullmatch(text):
         return 'read'
     read = False
     for index, part in enumerate(intent_clauses(text)):
