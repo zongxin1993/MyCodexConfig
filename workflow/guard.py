@@ -929,6 +929,8 @@ def mode_context(state, event, store):
     if command:
         action = command[1]
         if action and enabled != (action in ('启动', '启用')):
+            if not enabled:
+                valid_root(state, event['cwd'])
             unfinished = state['active'] and state['phase'] != 'verified'
             reset_task(state, store)
             enabled = not enabled
@@ -960,7 +962,8 @@ def hook(event, directory):
     # Untracked sessions without a supported start event stay untouched.
     if not store.path.exists(): return {}
     with store.locked() as state:
-        event_root = valid_root(state, event['cwd'])
+        # A disabled session can leave Git entirely. Revalidate on activation.
+        event_root = valid_root(state, event['cwd']) if state.get('mcc_enabled', True) else None
         mode = mode_context(state, event, store)
         if mode is not None:
             return mode

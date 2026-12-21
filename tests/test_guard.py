@@ -119,6 +119,22 @@ class GuardTests(unittest.TestCase):
         for index, result in enumerate(results):
             self.assertIn('已开启' if index % 2 else '已关闭', str(result))
 
+    def test_mcc_disabled_cwd(self):
+        other = self.base / 'other'
+        other.mkdir()
+        self.git(other, 'init', '-q')
+        self.event('UserPromptSubmit', prompt='关闭 MCC')
+        for cwd in (str(self.base), str(other)):
+            self.assertEqual(self.event('PreToolUse', cwd=cwd, tool_name='Bash',
+                                        tool_input={'command': 'touch file'}), {})
+            self.assertIn('已关闭', str(self.event('UserPromptSubmit', cwd=cwd, prompt='MCC 状态')))
+            with self.assertRaises((ValueError, subprocess.CalledProcessError)):
+                self.event('UserPromptSubmit', cwd=cwd, prompt='启动 MCC')
+            self.assertFalse(self.state()['mcc_enabled'])
+        self.event('UserPromptSubmit', prompt='启动 MCC')
+        with self.assertRaises(ValueError):
+            self.event('PreToolUse', cwd=str(other), tool_name='Bash', tool_input={'command': 'touch file'})
+
     def test_mcc_idle_and_errors(self):
         def send(text):
             return self.event('UserPromptSubmit', session_id='idle', prompt=text)
