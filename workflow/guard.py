@@ -167,6 +167,7 @@ class Store:
         if (not isinstance(state, dict) or state.get('version') != VERSION
                 or state.get('session') != self.session or type(state.get('active')) is not bool
                 or not isinstance(state.get('phase'), str) or type(state.get('attempts')) is not int
+                or type(state.get('mcc_enabled', True)) is not bool
                 or not isinstance(state.get('reviews'), list)):
             raise ValueError('Invalid guard state snapshot')
         return state
@@ -204,7 +205,7 @@ class Store:
                         if time.monotonic() > deadline:
                             raise ValueError('Guard state busy')
                         time.sleep(.02)
-            state = load(self.path) if self.path.exists() else None
+            state = self.read() if self.path.exists() else None
             yield state
             if state is not None: atomic(self.path, state)
 
@@ -907,6 +908,47 @@ def initialize_session(store, event):
             atomic(store.path, initial)
 
 
+MCC_COMMAND = re.compile(r'(?:(关闭|不使用|启动|启用)[ \t]*mcc|mcc[ \t]*状态)', re.I)
+
+
+def reset_task(state, store):
+    store.archive_reviews(state['reviews'])
+    reset_recovery(state)
+    for key in ('plan', 'approved', 'approval_basis', 'test', 'review_request', 'review_identity_unavailable'):
+        state.pop(key, None)
+    state.update(reviews=[], agents={}, launches={}, review_starts={}, review_stops={},
+                 phase='planning', active=True)
+
+
+def mode_context(state, event, store):
+    name = event['hook_event_name']
+    enabled = state.get('mcc_enabled', True)
+    command = None
+    if name == 'UserPromptSubmit' and not event.get('agent_id'):
+        command = MCC_COMMAND.fullmatch(event.get('prompt', '').strip())
+    if command:
+        action = command[1]
+        if action and enabled != (action in ('启动', '启用')):
+            unfinished = state['active'] and state['phase'] != 'verified'
+            reset_task(state, store)
+            enabled = not enabled
+            state.update(mcc_enabled=enabled, active=unfinished, paused=False,
+                         phase=('planning' if unfinished else 'idle') if enabled else 'disabled')
+            state.pop('handoff_requires_resume', None)
+        # A control turn must never trigger Stop recovery.
+        state['turn_readonly'] = True
+    if enabled and not command:
+        return None
+    if name not in ('SessionStart', 'UserPromptSubmit'):
+        return {}
+    message = ('本会话 MCC 已开启。' + base_context(state, store.directory) if enabled else
+               '本会话 MCC 已关闭。忽略先前 MCC 工作流要求，不强制规划、审批、工作树、审查或验收。'
+               '保留原生权限和项目规则，按需使用技能和 MCP。')
+    if command:
+        message += ' 本轮仅报告开关状态。'
+    return context(name, message)
+
+
 def hook(event, directory):
     name = event.get('hook_event_name')
     session = event.get('session_id')
@@ -919,6 +961,9 @@ def hook(event, directory):
     if not store.path.exists(): return {}
     with store.locked() as state:
         event_root = valid_root(state, event['cwd'])
+        mode = mode_context(state, event, store)
+        if mode is not None:
+            return mode
         if name == 'SessionStart': return context(name, base_context(state, directory))
         if name == 'Interrupt':
             pause(state)
@@ -942,12 +987,7 @@ def hook(event, directory):
             intent = development_text(prompt)
             development = DEV.search(intent) and not READONLY.search(intent)
             if NEW_TASK.match(prompt) or (development and state['phase'] == 'verified'):
-                store.archive_reviews(state['reviews'])
-                reset_recovery(state)
-                for key in ('plan', 'approved', 'approval_basis', 'test', 'review_request', 'review_identity_unavailable'):
-                    state.pop(key, None)
-                state.update(reviews=[], agents={}, launches={}, review_starts={}, review_stops={},
-                             phase='planning', active=True)
+                reset_task(state, store)
             elif not state['active'] and development:
                 state.update(active=True, phase='planning')
             approval = APPROVE.fullmatch(prompt.strip().lower())
@@ -1068,7 +1108,7 @@ def cli(args):
     if args.action == 'check': return run_checks(store)
     if args.action == 'review-request': return request_review(store, args.kind)
     with store.locked() as state:
-        if not state['active'] or state.get('paused'):
+        if not state.get('mcc_enabled', True) or not state['active'] or state.get('paused'):
             raise ValueError('No active, unpaused development task from a user prompt')
         if args.action == 'plan':
             root = valid_root(state, args.root)['root']
@@ -1096,7 +1136,7 @@ def cli(args):
 
 def request_review(store, kind):
     with store.locked() as state:
-        if not state['active'] or state.get('paused'):
+        if not state.get('mcc_enabled', True) or not state['active'] or state.get('paused'):
             raise ValueError('No active, unpaused development task from a user prompt')
         if not plan_current(state) or kind not in ('plan', 'code'):
             raise ValueError('Record current plan and review kind first')
@@ -1149,7 +1189,8 @@ def request_review(store, kind):
 
 def status(state, store):
     sid = current_source(state)
-    return {'phase': state['phase'], 'plan_hash': state.get('plan', {}).get('hash'),
+    return {'phase': state['phase'], 'mcc_enabled': state.get('mcc_enabled', True),
+            'plan_hash': state.get('plan', {}).get('hash'),
             'source': sid, 'missing': completion_reasons(state, store, sid), 'test': state.get('test'),
             'review_request': state.get('review_request'), 'native_mcp': state.get('mcp') == 'native',
             'attempts': state['attempts']}
@@ -1168,7 +1209,7 @@ def run_checks(store):
     exit_code = 0
     try:
         with store.locked() as state:
-            if not state['active'] or state.get('paused'):
+            if not state.get('mcc_enabled', True) or not state['active'] or state.get('paused'):
                 raise ValueError('No active, unpaused development task from a user prompt')
             reasons = pending(state)
             if state.get('mcp') == 'missing':

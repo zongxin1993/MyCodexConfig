@@ -56,6 +56,85 @@ class GuardTests(unittest.TestCase):
         return g.cli(argparse.Namespace(action=action, state_dir=str(self.states), session=self.session,
                    root=str(self.wt), file='.quality/plan.md', checks='.quality/checks.json', kind=None, **kw))
 
+    def test_mcc_commands_and_isolation(self):
+        def prompt(text, **kw):
+            return self.event('UserPromptSubmit', prompt=text, **kw)['hookSpecificOutput']['additionalContext']
+
+        before = self.state()
+        self.assertIn('已开启', prompt(' MCC状态 '))
+        self.assertEqual(dict(before, turn_readonly=True), self.state())
+        self.assertEqual(self.event('Stop'), {})
+        for text in ('“关闭 MCC”', '解释关闭 MCC', '关闭 MCC\n实现功能', '`不使用mcc`',
+                     '关闭\nMCC', g.RECOVERY_MARKER + '关闭 MCC'):
+            self.event('UserPromptSubmit', prompt=text)
+        self.event('SubagentStop', last_assistant_message='关闭 MCC')
+        self.assertTrue(self.action('status')['mcc_enabled'])
+        self.event('Interrupt')
+        for text in (' 不使用mCc ', '关闭\tMCC', 'MCC 状态', '新任务：实现功能'):
+            self.assertIn('已关闭', prompt(text))
+        self.assertIn('已关闭', str(self.event('SessionStart', source='resume')))
+        self.assertEqual(self.event('Stop'), {})
+        self.assertEqual(self.event('PreToolUse', tool_name='Bash', tool_input={'command': 'touch file'}), {})
+        for source, cwd in [('startup', self.root), ('fork', self.wt)]:
+            self.event('SessionStart', session_id=source, source=source, cwd=str(cwd))
+            self.assertIn('已开启', prompt('MCC 状态', session_id=source, cwd=str(cwd)))
+        self.assertIn('已关闭', prompt('mcc状态'))
+        for text in ('启动mcc', '启用 MCC'):
+            self.assertIn('已开启', prompt(text))
+        self.assertEqual(self.state()['phase'], 'planning')
+        self.assertIn('deny', str(self.event('PreToolUse', tool_name='Bash', tool_input={'command': 'touch file'})))
+
+    def test_mcc_invalidates_evidence(self):
+        self.prepare()
+        self.action('check')
+        late = {}
+        event = self.event
+        def delay(name, **kw):
+            if name == 'SubagentStop':
+                late.update(kw)
+                return {}
+            return event(name, **kw)
+        with patch.object(self, 'event', side_effect=delay):
+            self.review('plan', 'BLOCKED', ['OLD'], agent='old-reviewer')
+        self.assertTrue(late)
+        event('UserPromptSubmit', prompt='关闭 MCC')
+        self.assertEqual(event('Stop'), {})
+        with self.assertRaises(ValueError):
+            self.action('check')
+        event('UserPromptSubmit', prompt='启动 MCC')
+        event('SubagentStop', **late)
+        self.assertEqual(self.state()['reviews'], [])
+        self.assertTrue(list((self.states / 'review-archive').glob('*.json')))
+        for key in ('approved', 'plan', 'test'):
+            self.assertNotIn(key, self.state())
+
+    def test_mcc_concurrent_sessions(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.event('SessionStart', session_id='other', source='startup')
+        def submit(session):
+            return self.event('UserPromptSubmit', session_id=session,
+                              prompt='关闭 MCC' if session == self.session else 'MCC 状态')
+        with ThreadPoolExecutor(4) as pool:
+            results = list(pool.map(submit, [self.session, 'other'] * 3))
+        for index, result in enumerate(results):
+            self.assertIn('已开启' if index % 2 else '已关闭', str(result))
+
+    def test_mcc_idle_and_errors(self):
+        def send(text):
+            return self.event('UserPromptSubmit', session_id='idle', prompt=text)
+        self.event('SessionStart', session_id='idle', source='startup')
+        store = g.Store(self.states, 'idle')
+        with patch.object(g, 'atomic', side_effect=OSError('disk full')), self.assertRaises(OSError):
+            send('关闭 MCC')
+        self.assertIn('已开启', str(send('MCC 状态')))
+        send('关闭 MCC')
+        send('Implement a new feature')
+        send('启动 MCC')
+        self.assertFalse(store.read()['active'])
+        g.atomic(store.path, dict(store.read(), mcc_enabled=0))
+        with self.assertRaises(ValueError):
+            send('MCC 状态')
+
     def prepare(self, mcp=True):
         (self.wt / '.quality').mkdir(exist_ok=True)
         (self.wt / '.quality/plan.md').write_text('REQ: keep integer value. Check: unit tests. No external effects.')

@@ -1,5 +1,8 @@
 # Optional native workflow guard
 
+With a trusted Guard, standalone 不使用 MCC or 关闭 MCC disables mandatory MCC workflow for this session, 启用 MCC or 启动 MCC restores it, and MCC 状态 reports it. Follow the current Guard mode over earlier MCC instructions. While disabled skip all mandatory MCC steps below. Keep project rules and native permissions, skills and MCP remain optional. Without a confirmed mode default to enabled.
+Commands are case-insensitive for MCC and allow spaces or tabs between words. Resume with the same ID retains the mode. A new ID defaults on. Reactivation of unfinished work requires a new plan and fresh evidence.
+
 Read this only when a native `[MyCodexConfig guard]` hook receipt is present. No receipt means guard enforcement is unverified; follow the ordinary workflow and report that limitation. Do not invent hooks or tool names, enable hooks, trust hooks, change configuration, or restart clients from a task.
 
 The receipt supplies the runtime interpreter, helper path, state directory and actual session ID. Copy the quoted values from the receipt. Use the supplied interpreter for the status query so the hooks recognize it even if the shell's default Python differs.

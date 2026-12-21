@@ -34,6 +34,9 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(result['status'], 'INSTALLED')
             self.assertIn('existing-model', (home / '.codex/config.toml').read_text())
             self.assertIn('Existing user rules', (home / '.codex/AGENTS.md').read_text())
+            for file in ('AGENTS.md', 'skills/codex-workflow/SKILL.md'):
+                for command in ('关闭 MCC', '启动 MCC', 'MCC 状态'):
+                    self.assertIn(command, (home / '.codex' / file).read_text())
             self.assertEqual(json.loads((home / '.config/mycodexconfig/settings.json').read_text()), {'projects': []})
             self.assertTrue((home / '.codex/skills/codex-workflow/SKILL.md').is_file())
             self.assertEqual(install.install(home)['status'], 'UNCHANGED')
