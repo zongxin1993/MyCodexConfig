@@ -712,6 +712,44 @@ def shell_command(tool_input):
     return tool_input.get('command', tool_input.get('cmd'))
 
 
+IDLE_STATUS_FLAGS = frozenset((
+    '--short', '-s', '--branch', '-b', '-sb', '-bs', '-z', '--porcelain',
+    '--porcelain=v1', '--porcelain=v2', '--untracked-files=no', '--untracked-files=all',
+))
+
+
+def idle_checkout_probe(event, fact):
+    """Recognize only standalone status and marker probes in the event checkout."""
+    inp = event.get('tool_input')
+    parts = commands(shell_command(inp), compound=False)
+    if not parts or len(parts) != 1:
+        return False
+    if event.get('tool_target_is_remote') or inp.get('environment_id') is not None:
+        return False
+    cwd = event['cwd']
+    if any(inp.get(key, cwd) != cwd for key in ('workdir', 'cwd')):
+        return False
+    argv = parts[0]
+    if argv[:2] == ['rtk', 'git']:
+        argv = argv[1:]
+    elif argv[:2] == ['rtk', 'bypass']:
+        argv = argv[2:]
+    if argv[:1] == ['git']:
+        args = argv[1:]
+        if args[:1] == ['--no-optional-locks']:
+            args = args[1:]
+        elif not fact['isolated']:
+            # Do not extend the primary checkout exception to index refreshes.
+            return False
+        return args[:1] == ['status'] and all(arg in IDLE_STATUS_FLAGS for arg in args[1:])
+    if (not fact['isolated'] or len(argv) != 3 or argv[0] != 'test'
+            or argv[1] not in ('-e', '-f')):
+        return False
+    markers = (Path(fact['root']).parent / '.codex-worktree-name',
+               Path(fact['git_dir']) / 'codex-thread.json')
+    return any(argv[2] in (str(path), os.path.relpath(path, cwd)) for path in markers)
+
+
 def status_query(event, store):
     if event.get('tool_name') not in SHELL_TOOLS:
         return False
@@ -1317,6 +1355,9 @@ def hook(event, directory):
                 and (not state['active'] or state['phase'] == 'verified')):
             tool = event.get('tool_name')
             command = shell_command(event.get('tool_input'))
+            if (state['phase'] == 'idle' and tool in SHELL_TOOLS
+                    and idle_checkout_probe(event, event_root)):
+                return {}
             if tool in FILE_WRITE_TOOLS or (tool in SHELL_TOOLS and not read_only_command(command)):
                 # Publication of a verified change still goes through normal worktree checks.
                 parts = commands(command) if tool in SHELL_TOOLS else None

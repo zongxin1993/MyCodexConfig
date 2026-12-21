@@ -255,6 +255,80 @@ class GuardTests(unittest.TestCase):
                     self.assertEqual(g.prompt_intent(q + '? Could you fix it?'), 'develop')
                     self.assertEqual(g.prompt_intent(q + '，然后请修复问题'), 'develop')
 
+    def idle_probe(self, cmd, **options):
+        return self.event('PreToolUse', cwd=str(self.wt), tool_name='exec_command',
+                          tool_input={'cmd': cmd, **options})
+
+    def test_idle_probe_native_checkout(self):
+        self.session = 'idle-native'
+        owner = self.mark_native(self.wt)
+        self.event('SessionStart', source='startup', cwd=str(self.wt))
+        before = self.state()
+        self.assertEqual(before['phase'], 'idle')
+        for cmd in ('git --no-optional-locks status --short', 'rtk git --no-optional-locks status --short',
+                    'rtk git status -sb', 'git --no-optional-locks status --porcelain=v1 -z',
+                    'test -e ../.codex-worktree-name', f'test -e "{owner}"',
+                    f'test -f "{os.path.relpath(owner, self.wt)}"',
+                    f'test -f "{self.wt.parent / ".codex-worktree-name"}"',
+                    'rtk bypass test -e ../.codex-worktree-name'):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.idle_probe(cmd), {})
+                self.assertEqual(self.state(), before)
+        self.assertEqual(self.event('Stop'), {})
+        self.file_denial(self.patch())
+        self.event('UserPromptSubmit', prompt='新任务：修复代码', cwd=str(self.wt))
+        self.action('bind')
+        self.assertFalse(self.action('status')['grill']['complete'])
+        with self.assertRaisesRegex(ValueError, 'GrillMe'):
+            self.action('plan')
+        self.assertIn('GrillMe', self.file_denial(self.patch()))
+
+    def test_idle_probe_rejects_other_commands(self):
+        self.session = 'idle-deny'
+        self.event('SessionStart', source='startup', cwd=str(self.wt))
+        marker = 'test -e ../.codex-worktree-name'
+        query = 'git --no-optional-locks status --short'
+        for cmd in ('test -e .git', 'test -e /private/tmp/codex-thread.json', 'rtk ' + marker,
+                    'test -e ../other/.codex-worktree-name', 'test -d ../.codex-worktree-name',
+                    'test -e $(pwd)/../.codex-worktree-name', marker + ' -o -e other',
+                    marker + ' && touch file', marker + ' > file', marker + '; pwd',
+                    'git --no-optional-locks worktree add ../other', 'rtk git reset --hard',
+                    'git --no-optional-locks -c core.pager=other status', query + ' --output=file',
+                    query + ' | touch file', query + '\nrm file', query + ' && pwd',
+                    'rtk git status --short > file', './git --no-optional-locks status --short'):
+            with self.subTest(cmd=cmd):
+                self.file_denial(self.idle_probe(cmd))
+        self.file_denial(self.idle_probe(marker, environment_id='remote'))
+        self.file_denial(self.event('PreToolUse', cwd=str(self.wt), tool_name='exec_command',
+                                    tool_target_is_remote=True, tool_input={'cmd': marker}))
+        self.file_denial(self.idle_probe(marker, workdir=str(self.root)))
+        self.file_denial(self.idle_probe(marker, cwd=str(self.root), workdir=str(self.wt)))
+        self.assertEqual(self.state()['phase'], 'idle')
+        self.assertNotIn('grill', self.state())
+        self.event('Interrupt')
+        self.file_denial(self.idle_probe(marker))
+        self.file_denial(self.idle_probe(query))
+
+    def test_idle_probe_primary(self):
+        self.session = 'idle-primary'
+        self.event('SessionStart', source='startup')
+        def probe(cmd):
+            return self.event('PreToolUse', tool_name='exec_command', tool_input={'cmd': cmd})
+        self.assertEqual(probe('rtk git --no-optional-locks status --short'), {})
+        self.file_denial(probe('test -e ../.codex-worktree-name'))
+        self.file_denial(probe('rtk git status -sb'))
+
+    def test_idle_probe_verified_unchanged(self):
+        self.prepare()
+        self.action('check')
+        self.review('code')
+        self.event('Stop')
+        before = self.state()
+        self.assertEqual(before['phase'], 'verified')
+        self.file_denial(self.idle_probe('test -e ../.codex-worktree-name'))
+        self.file_denial(self.idle_probe('git --no-optional-locks status --short'))
+        self.assertEqual(self.state(), before)
+
     def test_idle_read_questions_keep_writes_blocked(self):
         self.session = 'audit-idle'
         self.event('SessionStart', source='startup')
