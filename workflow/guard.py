@@ -184,7 +184,7 @@ def identity(root):
     gd = Path(git(root, 'rev-parse', '--absolute-git-dir')).resolve()
     common = Path(git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir')).resolve()
     linked = gd != common and common / 'worktrees' in gd.parents
-    return {'root': str(checkout), 'common': str(common), 'isolated': linked}
+    return {'root': str(checkout), 'common': str(common), 'isolated': linked, 'git_dir': str(gd)}
 
 
 class Store:
@@ -260,6 +260,97 @@ def valid_root(state, path):
     return fact
 
 
+NATIVE_REQUIRED = ('Use this session’s native Codex worktree. Request Worktree or Handoff in Codex; '
+                   'if unavailable or cancelled, stop. Never create a manual or temporary fallback.')
+
+
+def native_owner(root, git_dir, session):
+    # Desktop chooses the worktree root. Verify its per-checkout metadata, not a hardcoded prefix.
+    try:
+        root, gd = Path(root), Path(git_dir)
+        marker = safe(root.parent / '.codex-worktree-name')
+        if not marker.is_file() or gd.parent.name != 'worktrees':
+            return False
+        if read_artifact(root / '.git').decode().rstrip() != 'gitdir: ' + str(gd):
+            return False
+        if read_artifact(gd / 'gitdir').decode().rstrip() != str(root / '.git'):
+            return False
+        info = load(gd / 'codex-thread.json')
+        return (isinstance(info, dict) and type(info.get('version')) is int and info['version'] == 1
+                and info.get('ownerThreadId') == session)
+    except (OSError, ValueError):
+        return False
+
+
+def binding_valid(state):
+    # Pre-upgrade bindings last only until reset_task. Every new bind records the Git directory.
+    return ('native_git_dir' not in state or
+            native_owner(state['worktree'], state['native_git_dir'], state['session']))
+
+
+def manual_add(argv, depth=0):
+    # Match the Git subcommand, not paths passed to git log or quoted search terms.
+    for i, arg in enumerate(argv):
+        name = Path(arg).name
+        if name == 'git':
+            pos = i + 1
+            while pos < len(argv) and argv[pos].startswith('-'):
+                option = argv[pos]
+                pos += 2 if option in ('-C', '-c', '--git-dir', '--work-tree', '--namespace',
+                                       '--config-env', '--super-prefix') else 1
+            return argv[pos:pos + 2] == ['worktree', 'add']
+        if (name in ('sh', 'bash', 'zsh', 'dash') and i + 2 < len(argv)
+                and argv[i + 1].startswith('-') and 'c' in argv[i + 1]):
+            return manual_worktree_command(argv[i + 2], depth + 1)
+    return False
+
+
+def ambiguous_add(part, depth):
+    # Expansions and redirects can obscure Git options or split the arguments.
+    # Keep the veto local to a command with both static subcommand words.
+    if manual_add(part, depth):
+        return True
+    for i, arg in enumerate(part):
+        if Path(arg.lstrip('$(')).name != 'git':
+            continue
+        if part[i + 1:i + 2] in (['log'], ['show'], ['diff'], ['grep']):
+            continue
+        if 'worktree' in part[i + 1:] and 'add' in part[part.index('worktree', i + 1) + 1:]:
+            return True
+    return False
+
+
+def manual_worktree_command(command, depth=0):
+    if not isinstance(command, str):
+        return False
+    command = command.replace('\\\n', '')
+    if 'worktree' not in command:
+        return False
+    if depth >= 4:
+        return True
+    parts = commands(command)
+    if parts is not None:
+        return any(manual_add(part, depth) for part in parts)
+    # Variables and redirections are outside the read-only grammar. Tokenize
+    # static words without expanding anything or granting read permission.
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=';&|<>\n')
+    lexer.whitespace_split = True
+    lexer.whitespace = ' \t\r'
+    lexer.commenters = ''
+    part = []
+    try:
+        for token in lexer:
+            if token and all(c in ';&|\n' for c in token):
+                if ambiguous_add(part, depth):
+                    return True
+                part = []
+            else:
+                part.append(token)
+    except ValueError:
+        return True
+    return ambiguous_add(part, depth)
+
+
 def parse_checks(manifest):
     if not isinstance(manifest, list) or not 1 <= len(manifest) <= MAX_CHECKS:
         raise ValueError(f'Declare 1..{MAX_CHECKS} approved checks')
@@ -309,8 +400,9 @@ def plan_digest(plan, checks):
 
 def source_id(state):
     if not state.get('worktree'): raise ValueError('No isolated worktree bound')
-    valid_root(state, state['worktree'])
-    if not identity(state['worktree'])['isolated']: raise ValueError('Worktree no longer isolated')
+    fact = valid_root(state, state['worktree'])
+    if not binding_valid(state): raise ValueError(NATIVE_REQUIRED)
+    if not fact['isolated']: raise ValueError('Worktree no longer isolated')
     return snapshot(state['worktree'])['id']
 
 
@@ -379,7 +471,8 @@ def plan_reasons(state, matches):
     if state.get('approved') != state.get('plan', {}).get('hash') or not state.get('approved'): reasons.append('wait for direct user approval naming the current plan hash')
     if state.get('mcp') != 'native':
         reasons.append('quality MCP missing/unverified; expose and invoke quality_info; report degradation')
-    if not state.get('worktree'): reasons.append('bind a real isolated worktree')
+    if not state.get('worktree'): reasons.append('bind a real isolated worktree via Codex')
+    elif not binding_valid(state): reasons.append(NATIVE_REQUIRED)
     plan = state.get('plan', {})
     reviews = state.get('reviews', [])
     plan_reviews = [r for r in reviews if r['kind'] == 'plan' and r['subject'] == plan.get('hash')]
@@ -541,7 +634,7 @@ def base_context(state, directory):
             'Mandatory GrillMe before planning: cat ' + shlex.quote(str(helper.parents[1] / grillme.GUIDE)) +
             ' then use guard.py bind/grill/status/plan/check in the installed release; record actual session ID from this hook. '
             'Do not invent approvals, native MCP calls, test results or independent review. '
-            'Primary source is read-only. Missing evidence forbids acceptance. '
+            'Primary source is read-only. Use only this session’s native Codex worktree. No manual fallback. '
             'If paused or waiting for user approval, stop and state the missing decision. '
             'First call review-request --kind plan|code, then dispatch a fresh independent reviewer using '
             'the exact task_name returned and include the review nonce in the instructions. '
@@ -603,9 +696,6 @@ def read_only_command(command, *, allow_workflow_setup=True):
             if args in (['remote', '-v'], ['remote', '--verbose']): continue
             if git_query(args): continue
             if args[:2] == ['worktree', 'list']: continue
-            if (allow_workflow_setup and args[:2] == ['worktree', 'add']
-                    and not any(x.startswith('--') and x not in ('--detach',) for x in args[2:])):
-                continue
         # Own helper performs its own validation; do not bless arbitrary Python.
         if (allow_workflow_setup and cmd.startswith('python') and len(part) >= 3
                 and Path(part[1]).resolve() == Path(__file__).resolve()):
@@ -708,6 +798,10 @@ def file_names(tool, inp):
 
 def file_worktree(state, fact, *, absolute_from_default):
     bound = state.get('worktree')
+    if bound and not binding_valid(state):
+        return None
+    if not bound and not native_owner(fact['root'], fact['git_dir'], state['session']):
+        return None
     if fact['isolated'] and (not bound or fact['root'] == bound):
         return Path(fact['root'])
     if bound and not fact['isolated'] and absolute_from_default:
@@ -1115,6 +1209,9 @@ MCC_COMMAND = re.compile(r'(?:(关闭|不使用|启动|启用)[ \t]*mcc|mcc[ \t]
 
 def reset_task(state, store):
     store.archive_reviews(state['reviews'])
+    if 'native_git_dir' not in state or not binding_valid(state):
+        state.pop('worktree', None)
+        state.pop('native_git_dir', None)
     state.pop('paused_verified', None)
     state.pop('grill', None)
     reset_recovery(state)
@@ -1207,6 +1304,9 @@ def hook(event, directory):
                     state['approval_basis'] = digest(prompt)
                     state['approved'] = approval[1]
             return context(name, base_context(state, directory)) if state['active'] else {}
+        if (name == 'PreToolUse' and event.get('tool_name') in SHELL_TOOLS
+                and manual_worktree_command(shell_command(event.get('tool_input')))):
+            return deny(NATIVE_REQUIRED)
         if name == 'PreToolUse' and state.get('paused'):
             tool = event.get('tool_name')
             if tool in FILE_WRITE_TOOLS or (tool in SHELL_TOOLS and not read_only_command(
@@ -1337,6 +1437,8 @@ def cli(args):
             raise ValueError('No active, unpaused development task from a user prompt')
         if historical(state):
             raise ValueError('Historical verification is read-only. Start 新任务：<request> first.')
+        if args.action in ('grill', 'plan') and not binding_valid(state):
+            raise ValueError(NATIVE_REQUIRED)
         if args.action == 'grill':
             root = valid_root(state, args.root)['root']
             path = safe(Path(root) / args.file).resolve()
@@ -1353,12 +1455,15 @@ def cli(args):
             if not evidence:
                 raise ValueError('GrillMe: complete analysis and register with guard grill before planning')
             root = valid_root(state, args.root)['root']
+            if root != state.get('worktree'):
+                raise ValueError(NATIVE_REQUIRED)
             file = safe(Path(root) / args.file); checks_file = safe(Path(root) / args.checks)
             for path in (file, checks_file):
                 if Path(root) not in path.resolve().parents: raise ValueError('Plan outside repository')
             text = plan_text(file); manifest = load(checks_file)
             if not text.strip() or len(text) > 100000: raise ValueError('Empty/oversized plan')
-            parse_checks(manifest)
+            if any(manual_add(argv) for argv, _ in parse_checks(manifest)):
+                raise ValueError(NATIVE_REQUIRED)
             value = digest({'text': text, 'checks': manifest, 'grill': evidence})
             old = state.get('plan', {}).get('hash')
             state['plan'] = {'file': str(file), 'checks_file': str(checks_file), 'hash': value, 'grill': evidence}
@@ -1368,6 +1473,9 @@ def cli(args):
         elif args.action == 'bind':
             fact = valid_root(state, args.root)
             if not fact['isolated']: raise ValueError('Implementation requires linked Git worktree')
+            if not native_owner(fact['root'], fact['git_dir'], store.session):
+                raise ValueError(NATIVE_REQUIRED)
+            state['native_git_dir'] = fact['git_dir']
             if state.get('worktree') != fact['root']:
                 state.pop('test', None)
             state['worktree'] = fact['root']
@@ -1379,6 +1487,7 @@ def request_review(store, kind):
     with store.locked() as state:
         if not state.get('mcc_enabled', True) or not state['active'] or state.get('paused'):
             raise ValueError('No active, unpaused development task from a user prompt')
+        if not binding_valid(state): raise ValueError(NATIVE_REQUIRED)
         if not plan_current(state) or kind not in ('plan', 'code'):
             raise ValueError('Record current plan and review kind first')
         sid = source_id(state) if kind == 'code' else None
@@ -1474,6 +1583,8 @@ def run_checks(store):
         for index, (argv, timeout) in enumerate(checks):
             with store.locked() as state:
                 running_check(state, run)
+                if not binding_valid(state) or manual_add(argv):
+                    raise ValueError(NATIVE_REQUIRED)
             timed_out = False
             try:
                 result = subprocess.run(argv, cwd=worktree, stdout=subprocess.PIPE,

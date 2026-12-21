@@ -38,8 +38,112 @@ class GuardTests(unittest.TestCase):
         self.git(self.root, 'commit', '-qm', 'fixture')
         self.wt = self.base / 'worktree'
         self.git(self.root, 'worktree', 'add', '--detach', str(self.wt), 'HEAD')
+        self.mark_native(self.wt)
         self.event('SessionStart', source='startup')
         self.event('UserPromptSubmit', prompt='Implement a new feature')
+
+    def mark_native(self, tree):
+        # Only disposable Git fixtures model Desktop metadata.
+        self.assertTrue(tree.is_relative_to(self.base))
+        (tree.parent / '.codex-worktree-name').touch()
+        owner = Path(self.git(tree, 'rev-parse', '--absolute-git-dir').strip()) / 'codex-thread.json'
+        owner.write_text(json.dumps({'version': 1, 'ownerThreadId': self.session}))
+        return owner
+
+    def test_native_tree_binding_and_planning(self):
+        owner = self.mark_native(self.wt)
+        marker = self.wt.parent / '.codex-worktree-name'
+        plan = '*** Add File: .quality/test.md'
+        for invalid in (None, 'invalid', '{}', '{"version":1,"ownerThreadId":"other"}'):
+            with self.subTest(invalid=invalid):
+                if invalid is None:
+                    owner.unlink()
+                else:
+                    owner.write_text(invalid)
+                with self.assertRaisesRegex(ValueError, 'Codex'):
+                    self.action('bind')
+                self.file_denial(self.file_patch(plan, '+plan', workdir=self.wt))
+        self.mark_native(self.wt)
+        marker.unlink()
+        with self.assertRaisesRegex(ValueError, 'Codex'):
+            self.action('bind')
+        self.mark_native(self.wt)
+        self.action('bind')
+        self.assertEqual(self.file_patch(plan, '+plan', workdir=self.wt), {})
+
+    def test_native_tree_custom_root(self):
+        other = self.base / 'Configured location' / 'abcd' / 'project'
+        self.git(self.root, 'worktree', 'add', '--detach', str(other), 'HEAD')
+        def bind():
+            return g.cli(argparse.Namespace(action='bind', session=self.session,
+                                            state_dir=self.states, root=other))
+        with self.assertRaisesRegex(ValueError, 'Codex'):
+            bind()
+        owner = self.mark_native(other)
+        owner.rename(owner.with_suffix('.saved'))
+        owner.symlink_to(owner.with_suffix('.saved'))
+        with self.assertRaisesRegex(ValueError, 'Codex'):
+            bind()
+        owner.unlink()
+        self.mark_native(other)
+        bind()
+        self.assertEqual(self.state()['worktree'], str(other))
+        self.event('UserPromptSubmit', prompt='新任务：整理')
+        self.assertEqual(self.state()['worktree'], str(other))
+        self.assertNotIn('approved', self.state())
+
+    def test_native_tree_recheck_and_preserve(self):
+        self.prepare()
+        old = self.state()
+        owner = self.mark_native(self.wt)
+        owner.write_text('{"version":1,"ownerThreadId":"other"}')
+        self.file_denial(self.patch())
+        self.file_denial(self.file_patch('*** Add File: .quality/x', '+test', workdir=self.wt))
+        with self.assertRaisesRegex(ValueError, 'Codex'):
+            self.action('check')
+        self.assertEqual(self.state(), old)
+
+    def test_native_tree_manual_creation(self):
+        def shell(command):
+            return self.event('PreToolUse', tool_name='Bash',
+                              tool_input={'command': command, 'workdir': str(self.wt)})
+        for approved in (False, True):
+            if approved:
+                self.prepare()
+            self.assertEqual(shell('git worktree list'), {})
+            self.assertEqual(shell('git log -- worktree add'), {})
+            self.assertFalse(g.manual_worktree_command(
+                "git worktree list && rg 'git worktree add' README.md 2>/dev/null"))
+            for cmd in ('git worktree add --detach /tmp/task', 'rtk git worktree add /private/tmp/task',
+                        'git -C . worktree add sibling', 'pwd && git worktree add sibling',
+                        'rtk bypass git worktree add sibling', '/usr/bin/git worktree add sibling',
+                        'git worktree add sibling > log', "zsh -lc 'git worktree add sibling'",
+                        'git -C . worktree \\\n  add sibling', "git -C $repo worktree 'add' sibling",
+                        'git -c color.ui=auto worktree add "$target"',
+                        'git -C $(pwd) worktree add sibling', 'git 2>/dev/null worktree add sibling',
+                        'git worktree >/dev/null add sibling'):
+                with self.subTest(approved=approved, cmd=cmd):
+                    self.assertIn('Codex', self.file_denial(shell(cmd)))
+
+        with self.assertRaisesRegex(ValueError, 'Codex'):
+            self.set_checks(['git', 'worktree', 'add', 'sibling'])
+        with self.assertRaisesRegex(ValueError, 'Codex'):
+            self.set_checks(['sh', '-c', 'git worktree add sibling'])
+
+    def test_native_tree_old_task_only(self):
+        self.prepare()
+        with g.Store(self.states, self.session).locked() as state:
+            state.pop('native_git_dir', None)
+        self.mark_native(self.wt).unlink()
+        dirty = self.wt / 'notes'
+        dirty.write_text('preserve me')
+        self.assertEqual(self.patch(), {})
+        self.event('UserPromptSubmit', prompt='新任务：修复测试')
+        self.assertNotIn('worktree', self.state())
+        self.file_denial(self.patch())
+        with self.assertRaisesRegex(ValueError, 'Codex'):
+            self.action('bind')
+        self.assertEqual(dirty.read_text(), 'preserve me')
 
     def tearDown(self): self.tmp.cleanup()
 
@@ -506,6 +610,7 @@ class GuardTests(unittest.TestCase):
                             'git ls-remote origin refs/heads/master && touch x'):
                 self.assertIn('deny', str(query(command)), command)
         self.session = 'query'
+        self.mark_native(self.wt)
         self.event('SessionStart', source='startup')
         verify()
         self.event('UserPromptSubmit', prompt='Implement a feature')
@@ -787,6 +892,7 @@ class GuardTests(unittest.TestCase):
             self.assertNotIn('grill', self.state())
             self.assertNotIn('approved', self.state())
         self.session = 'unclassified'
+        self.mark_native(self.wt)
         self.event('SessionStart', source='startup')
         probe()
         self.prepare()
@@ -1125,6 +1231,7 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(self.action('status')['missing'], [])
         sibling = self.base / 'sibling'
         self.git(self.root, 'worktree', 'add', '--detach', str(sibling), 'HEAD')
+        self.mark_native(sibling)
         result = g.cli(argparse.Namespace(action='bind', session=self.session, state_dir=self.states, root=sibling))
         self.assertIsNone(result['test'])
         self.assertIn('obtain independent code review on current source', result['missing'])
@@ -1599,6 +1706,7 @@ class GuardTests(unittest.TestCase):
         self.assertIn('F-1', ';'.join(self.action('status')['missing']))
         other = self.base / 'other'
         self.git(self.root, 'worktree', 'add', '--detach', str(other), 'HEAD')
+        self.mark_native(other)
         g.cli(argparse.Namespace(action='bind', session=self.session, state_dir=self.states, root=other))
         self.assertIn('F-1', ';'.join(self.action('status')['missing']))
 
@@ -2223,6 +2331,7 @@ class GuardTests(unittest.TestCase):
         self.assertIn('--session handoff-target', receipt)
         self.assertIn('phase: planning', receipt)
         self.session = 'handoff-target'
+        self.mark_native(self.wt)
         state = self.state()
         self.assertEqual(state['origin'], str(self.wt))
         self.assertEqual(state['common'], str(self.root / '.git'))
@@ -2245,6 +2354,7 @@ class GuardTests(unittest.TestCase):
         transcript = self.handoff_transcript()
         self.handoff_start(transcript)
         self.session = 'handoff-target'
+        self.mark_native(self.wt)
         self.assertEqual(self.state()['phase'], 'idle')
         self.assertFalse(self.state()['active'])
         self.event('UserPromptSubmit', prompt='Fix a fixture', cwd=str(self.wt))
@@ -2260,6 +2370,7 @@ class GuardTests(unittest.TestCase):
         transcript = self.handoff_transcript()
         self.handoff_start(transcript)
         self.session = 'handoff-target'
+        self.mark_native(self.wt)
         self.assertEqual(self.state()['phase'], 'paused')
         self.file_denial(self.patch())
         self.file_denial(self.file_patch('*** Add File: .quality/probe.md', '+plan', cwd=str(self.wt)))
@@ -2276,8 +2387,8 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(self.state()['phase'], 'paused')
         self.event('UserPromptSubmit', prompt='resume task')
         self.assertIn('direct user approval', self.file_denial(self.patch()))
-        self.assertEqual(self.event('PreToolUse', tool_name='Bash',
-                                    tool_input={'command': 'git worktree add --detach fixture'}), {})
+        self.file_denial(self.event('PreToolUse', tool_name='Bash',
+                                    tool_input={'command': 'git worktree add --detach fixture'}))
 
     def test_handoff_resume_recovers_only_proven_linked_fork(self):
         transcript = self.handoff_transcript()
@@ -2287,6 +2398,7 @@ class GuardTests(unittest.TestCase):
         self.assertIn('phase: planning',
                       self.handoff_start(transcript, source='resume')['hookSpecificOutput']['additionalContext'])
         self.session = 'handoff-target'
+        self.mark_native(self.wt)
         self.assertTrue(self.state()['active'])
         self.file_denial(self.patch())
 

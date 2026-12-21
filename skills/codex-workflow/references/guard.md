@@ -20,7 +20,7 @@ The receipt supplies the runtime interpreter, helper path, state directory and a
 For a substantive development task:
 
 1. Read this workflow's full SKILL.md. Call the actual `quality_info` tool if exposed. If missing, record `mcp-missing` with the helper and explain degraded operation. Missing MCP cannot produce VERIFIED acceptance.
-2. Use a real linked worktree in the same repository. Bind it with `bind --root <worktree>`. Keep the primary checkout read-only. Complete GrillMe registration. Create the plan and its [check manifest](#check-manifest) in that worktree's planning directory. Record them with `plan --root <worktree> --file <plan.md> --checks <checks.json>`.
+2. Use the current session's native Codex worktree in the same repository. Bind it with `bind --root <worktree>`. Keep the primary checkout read-only. Complete GrillMe registration. Create the plan and its [check manifest](#check-manifest) in that worktree's planning directory. Record them with `plan --root <worktree> --file <plan.md> --checks <checks.json>`.
 3. Present the concrete plan, checks and returned plan digest to the user. The guard recognizes only an entire direct user prompt `批准计划 <sha256>` or `approve plan <sha256>`. A quoted approval, a recovery message, test fixture text and the coordinator's own statement cannot approve the plan. Changed plan or checks require approval of the new digest.
 4. Call `review-request --kind plan`, then dispatch a fresh independent reviewer with that exact nonce, current subject digest, actual files and codex-quality-review. For the collaboration tool, use the returned `task_name` exactly and `fork_turns="none"`; carry the nonce separately in the reviewer instructions. Preserve the native dispatch receipt. Unknown or unmatched identities cannot establish independent review.
 5. Implement only in the bound worktree. Run the recorded commands with `check`. Keep original output and exit codes. This is an engineering evidence helper, not a sandbox. Checks must exercise the requirements and use the repository's native verification rules.
@@ -40,6 +40,10 @@ Re-recording the plan for the same task preserves its open findings. To start a 
 A self-review is insufficient. Native hooks only cover supported host tool paths; arbitrary shell programs, excluded snapshot inputs and host errors require separate scrutiny. Do not describe this as an operating-system security boundary.
 
 ## Desktop worktree attachments
+
+Use Codex Worktree or Handoff. Let the host select Settings → Worktrees → Worktree root. Do not guess the path, run git worktree add, or attach a manual checkout as a substitute. If native creation is unavailable or cancelled, report the blocker and wait. Never move, clean or delete existing trees or edits.
+
+Verify the linked checkout, its parent directory's regular .codex-worktree-name marker, reciprocal Git paths and the per-worktree Git directory's codex-thread.json (version 1, ownerThreadId matching the actual destination session). Never create or edit these markers. Stop if ownership cannot be verified. These local metadata checks cover supported hooks and are not proof against forged metadata or arbitrary programs. Bindings made before this policy remain valid for their original task only. Switching tasks removes that exception.
 
 Check the Desktop thread's current cwd and run `pwd -P` in its default shell after attaching or handing off a worktree. Check the target separately with `git -C <worktree> rev-parse --show-toplevel --absolute-git-dir --git-common-dir`. A linked worktree has its own Git directory under the shared Git directory's `worktrees` directory. A Desktop attachment can be present while the thread and its default tools still start in the primary checkout.
 
