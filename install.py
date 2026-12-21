@@ -3,12 +3,15 @@
 import argparse
 from datetime import datetime, timezone
 import hashlib
+import importlib.util
 import json
+import marshal
 import os
 import re
 from pathlib import Path
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import uuid
@@ -157,7 +160,79 @@ def unique_json_object(pairs):
     return result
 
 
-def merge_hooks(raw, home, release, python, enabled):
+def release_id(files):
+    return sha(b''.join(k.encode() + b'\0' + v for k, v in files.items()))[:20]
+
+
+def guard_inputs(files):
+    # Include local imports, receipt-bound guidance, validation data and review delegate.
+    modules = ('__init__', 'guard', 'grillme', 'shellreads', 'ocr_review', 'snapshot', 'contract', 'schema')
+    paths = {'workflow/' + name + '.py' for name in modules}
+    paths.update(('schemas/requirements.schema.json', 'bin/ocr'))
+    return {k: v for k, v in files.items() if k in paths or k.startswith('skills/codex-workflow/')}
+
+
+def check_cache(path):
+    # Never deserialize untrusted bytecode. Recompile the installed source and
+    # compare the code payload after CPython's 16-byte cache header.
+    match = re.search(r'\.' + re.escape(sys.implementation.cache_tag) + r'(?:\.opt-([12]))?\.pyc$', path.name)
+    if not match:
+        return  # Other interpreters use distinct cache names.
+    source = Path(importlib.util.source_from_cache(str(path)))
+    safe(source)
+    if not source.is_file():
+        raise ValueError('Unexpected guard bytecode cache')
+    try:
+        code = compile(source.read_bytes(), str(source), 'exec', dont_inherit=True, optimize=int(match[1] or 0))
+    except SyntaxError as exc:
+        raise ValueError('Invalid installed guard source') from exc
+    cached = path.read_bytes()[16:]
+    if marshal.dumps(code) == cached:
+        return
+    # CPython 3.11 can encode short strings differently after installer imports
+    # have interned them. Also try a fresh process, without loading the release.
+    compiler = (
+        "import marshal, re, sys\n"
+        "code = compile(sys.stdin.buffer.read(), sys.argv[1], 'exec', optimize=int(sys.argv[2]))\n"
+        "sys.stdout.buffer.write(marshal.dumps(code))"
+    )
+    clean = subprocess.run([sys.executable, '-ISB', '-c', compiler, str(source), match[1] or '0'],
+                           input=source.read_bytes(), capture_output=True, timeout=10)
+    if clean.returncode or clean.stdout != cached:
+        raise ValueError('Modified guard bytecode cache')
+
+
+def same_guard(previous, files):
+    """Check the immutable previous release without executing code from it."""
+    safe(previous)
+    manifest = previous / 'release.json'
+    safe(manifest)
+    if not manifest.is_file():
+        raise ValueError('Missing installed guard release manifest')
+    old = {}
+    for path in sorted(previous.rglob('*'), key=lambda p: p.as_posix()):
+        if path.is_symlink():
+            raise ValueError('Refuse symlink in installed guard release')
+        if path == manifest or path.is_dir():
+            continue
+        if not path.is_file():
+            raise ValueError('Unexpected file in installed guard release')
+        if path.parent.name == '__pycache__' and path.suffix == '.pyc':
+            check_cache(path)
+            continue
+        old[path.relative_to(previous).as_posix()] = path.read_bytes()
+    expected = {'files': {k: sha(v) for k, v in old.items()}}
+    if (json.loads(manifest.read_bytes(), object_pairs_hook=unique_json_object) != expected
+            or release_id(old) != previous.name):
+        raise ValueError('Modified installed guard release')
+    if guard_inputs(old) != guard_inputs(files):
+        return False
+    if 'bin/ocr' in old and not os.access(previous / 'bin/ocr', os.X_OK):
+        raise ValueError('Installed guard OCR is not executable')
+    return True
+
+
+def merge_hooks(raw, home, release, python, enabled, files):
     document = json.loads(raw, object_pairs_hook=unique_json_object) if raw is not None else {}
     if not isinstance(document, dict) or not isinstance(document.get('hooks', {}), dict):
         raise ValueError('Invalid hooks.json: expected an object containing a hooks object')
@@ -165,16 +240,15 @@ def merge_hooks(raw, home, release, python, enabled):
     merged = {}
     state_dir = str(home / '.local/state/mycodexconfig/guard')
     command = shlex.join([python, str(release / 'workflow/guard.py'), 'hook', '--state-dir', state_dir])
-    guards = {}
-    had_guard = False
-    trust_changed = False
+    targets = {}
+    existing = {}
     if enabled is not False:
         for event in GUARD_EVENTS:
             handler = {'type': 'command', 'command': command, 'statusMessage': GUARD_STATUS,
                        'timeout': 3 if event == 'Interrupt' else 10}
             if event in CONTEXT_EVENTS:
                 handler['additionalContextLimit'] = 1200
-            guards[event] = handler
+            targets[event] = handler
     for event, groups in original.items():
         if not isinstance(groups, list):
             raise ValueError('Invalid hooks.json groups: ' + event)
@@ -193,27 +267,41 @@ def merge_hooks(raw, home, release, python, enabled):
             if (len(owned) != 1 or len(group['hooks']) != 1 or set(group) != {'hooks'}
                     or not is_guard_handler(owned[0], release.parent, state_dir)):
                 raise ValueError('Foreign workflow guard hook collision: ' + event)
-            had_guard = True
-            handler = guards.pop(event, None)
-            if handler is not None and handler['command'] != owned[0]['command']:
-                trust_changed = True
+            if event not in GUARD_EVENTS or event in existing:
+                raise ValueError('Unexpected or duplicate workflow guard hook: ' + event)
+            existing[event] = owned[0]
+            handler = targets.get(event)
             kept_groups.append({'hooks': [handler]} if handler is not None else None)
         while kept_groups and kept_groups[-1] is None:
             kept_groups.pop()
         if kept_groups or not groups:
             # Hook trust IDs include the matcher-group index. Preserve later foreign IDs.
             merged[event] = [group if group is not None else {'hooks': []} for group in kept_groups]
-    active = enabled is True or (enabled is None and had_guard)
+    active = enabled is True or (enabled is None and bool(existing))
     if active:
-        for event, handler in guards.items():
-            merged.setdefault(event, []).append({'hooks': [handler]})
+        for event, handler in targets.items():
+            if event not in existing:
+                merged.setdefault(event, []).append({'hooks': [handler]})
+    guard_release = release
+    trust_changed = False
+    if active and existing:
+        # Keep the exact command, never redirect a trusted path to different code.
+        previous = Path(shlex.split(next(iter(existing.values()))['command'])[1]).parents[1]
+        old_command = shlex.join([python, str(previous / 'workflow/guard.py'), 'hook', '--state-dir', state_dir])
+        if (previous != release and re.fullmatch('[0-9a-f]{20}', previous.name)
+                and existing == {e: dict(h, command=old_command) for e, h in targets.items()}
+                and same_guard(previous, files)):
+            guard_release = previous
+            for handler in targets.values():
+                handler['command'] = old_command
+        trust_changed = existing != targets
     foreign_stop = active and any(
         handler.get('statusMessage') != GUARD_STATUS
         for group in merged.get('Stop', []) for handler in group['hooks'])
     if merged != original:
         document['hooks'] = merged
         raw = (json.dumps(document, ensure_ascii=False, indent=2) + '\n').encode()
-    return raw, active, foreign_stop, trust_changed
+    return raw, active, foreign_stop, trust_changed, guard_release
 
 
 def is_guard_handler(handler, releases, state_dir):
@@ -243,7 +331,7 @@ def install(home, context7=True, ast_grep=None, workflow_hooks=None, *, ocr=None
             raise ValueError('Foreign MCP collision: ' + name)
     files = payload(ast_grep, ocr)
     ocr_path = ocr[0] if ocr is not None else None
-    identity = sha(b''.join(k.encode() + b'\0' + v for k, v in files.items()))[:20]
+    identity = release_id(files)
     files['release.json'] = (json.dumps({'files': {k: sha(v) for k, v in files.items()}}, sort_keys=True) + '\n').encode()
     release = home / '.local/share/mycodexconfig/releases' / identity
     safe(release)
@@ -258,16 +346,21 @@ def install(home, context7=True, ast_grep=None, workflow_hooks=None, *, ocr=None
     tomllib.loads(desired[config].decode())  # validate the full merged configuration before any write
     hook_config = home / '.codex/hooks.json'; safe(hook_config)
     old_hooks = hook_config.read_bytes() if hook_config.exists() else None
-    new_hooks, active_hooks, foreign_stop, trust_changed = merge_hooks(old_hooks, home, release, python, workflow_hooks)
+    new_hooks, active_hooks, foreign_stop, trust_changed, guard_release = merge_hooks(
+        old_hooks, home, release, python, workflow_hooks, files)
     if new_hooks is not None: desired[hook_config] = new_hooks
     result = {'release': str(release)}
+    if active_hooks:
+        result['guard_release'] = str(guard_release)
+        if guard_release == release and release.exists() and not same_guard(release, files):
+            raise ValueError('Modified installed guard release')
     if ocr_path:
         result['ocr'] = {'version': OCR_VERSION, 'path': str(release / ocr_path)}
     warnings = []
     if foreign_stop:
         warnings.append('Existing Stop hooks can affect workflow guard continuation')
     if trust_changed:
-        warnings.append('Workflow guard commands changed. Review hook trust again in Codex before relying on them')
+        warnings.append('Workflow guard hooks changed. Review hook trust again in Codex before relying on them')
     if active_hooks:
         inline_hooks = parsed.get('hooks', {})
         if isinstance(inline_hooks, dict) and any(isinstance(groups, list) and groups
@@ -292,10 +385,17 @@ def install(home, context7=True, ast_grep=None, workflow_hooks=None, *, ocr=None
     settings = home / '.config/mycodexconfig/settings.json'; safe(settings)
     if not settings.exists(): desired[settings] = b'{"projects": []}\n'
     snapshots = {config: old_config_bytes, hook_config: old_hooks}
+    def verify_pinned_guard():
+        if active_hooks and guard_release != release:
+            safe(hook_config)
+            if hook_config.read_bytes() != old_hooks or not same_guard(guard_release, files):
+                raise ValueError('Concurrent change to pinned workflow guard')
+
     changes = {p: v for p, v in desired.items() if not p.exists() or p.read_bytes() != v}
     if not changes:
         if release.exists(): return {'status': 'UNCHANGED', **result}
         deploy_release(release, files, ocr_path)
+        verify_pinned_guard()
         return {'status': 'RUNTIME_RESTORED', **result}
     backup = home / '.codex/backups/mycodexconfig' / (datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:8])
     safe(backup); backup.mkdir(parents=True, mode=0o700)
@@ -317,6 +417,7 @@ def install(home, context7=True, ast_grep=None, workflow_hooks=None, *, ocr=None
                 if (p.read_bytes() if p.exists() else None) != snapshots[p]:
                     raise ValueError('Concurrent change; refusing install: ' + str(p.relative_to(home)))
             atomic(p, data); applied.append(p)
+        verify_pinned_guard()
     except Exception as exc:
         preserved = []
         for p in reversed(applied):

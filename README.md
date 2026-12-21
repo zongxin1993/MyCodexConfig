@@ -130,6 +130,10 @@ python3 install.py
 
 安装器会先备份，再安装技能和独立运行目录，更新本包管理的配置部分。你的模型、provider、登录信息和已有 hooks 会保留。重复安装无变化时返回 `UNCHANGED`。
 
+已启用工作流守卫时，安装结果中的 `release` 是质量服务运行目录，`guard_release` 是 Hook 实际调用的目录。仅升级质量工具等无关内容时，安装器校验原运行包并保留原 Hook 命令。两个目录可能不同，请保留两者，按原生回执给出的路径读取规程并调用 Guard。新任务仍须重新完成 GrillMe。
+
+首次启用或 Guard 代码、依赖、解释器路径及 Hook 定义变化后，请在 Codex 中审阅相关 Hook。安装器不会授予信任，也不会恢复已失效的信任。若 Codex 显示 `modified`，请先核对命令和运行包，再决定是否信任。验证时请新建会话检查原生回执。若旧包损坏，请核实来源并恢复原版后重试。
+
 OCR 自动安装支持 macOS 和 Linux 的 x86-64、arm64。安装器优先复用已通过 SHA-256 校验的 OCR，缺少时从官方发布下载对应平台的资产。成功结果的 `ocr.path` 给出可执行文件位置。离线初装可传入匹配当前平台的官方发布文件。OCR 下载、校验或启动失败时，安装返回 `BLOCKED`，原配置继续可用。 [OCR 官方发布文件](https://github.com/alibaba/open-code-review/releases/tag/v1.14.10)
 
 ```sh

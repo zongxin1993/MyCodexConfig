@@ -3,6 +3,8 @@ import hashlib
 import importlib.util
 import io
 import json
+import marshal
+import py_compile
 from pathlib import Path
 import shlex
 import subprocess
@@ -247,6 +249,162 @@ class InstallerTests(unittest.TestCase):
             install.install(home, workflow_hooks=False)
             self.assertEqual(json.loads(path.read_text())['hooks']['Stop'], [{'hooks': []}, foreign])
 
+    def test_workflow_hooks_keep_immutable_guard_across_quality_upgrades(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = self.home(td)
+            path = home / '.codex/hooks.json'
+            first = install.install(home, workflow_hooks=True)
+            original = path.read_bytes()
+            config = path.with_name('config.toml')
+            trust = '\n[hooks.state."session_start:0:0"]\ntrusted_hash = "test-trust"\n'
+            config.write_text(config.read_text() + trust)
+            subprocess.run(['git', 'init', '-q', str(home)], check=True)
+            def event(name, **kw):
+                handler = json.loads(path.read_bytes())['hooks'][name][0]['hooks'][0]
+                return json.loads(subprocess.check_output(shlex.split(handler['command']), cwd=home,
+                    input=json.dumps(dict(kw, session_id='upgrade', cwd=str(home), hook_event_name=name)),
+                    text=True))
+            event('SessionStart', source='startup')  # Exercise real Python caches.
+            upgraded = install.payload()
+            for filename in ('tools.py', 'workflow/rust_navigation.py'):
+                upgraded[filename] += b'\n# Upgrade fixture\n'
+                with patch.object(install, 'payload', side_effect=lambda *_: upgraded.copy()):
+                    result = install.install(home)
+                    self.assertEqual(install.install(home)['status'], 'UNCHANGED')
+                self.assertEqual(path.read_bytes(), original)
+                self.assertEqual(result['guard_release'], first['release'])
+                self.assertNotIn('warnings', result)
+                self.assertIn(trust, config.read_text())
+                self.assertNotEqual(result['release'], first['release'])
+                self.assertEqual(install.tomllib.loads(config.read_text())['mcp_servers']['quality']['cwd'],
+                                 result['release'])
+            receipt = event('UserPromptSubmit', prompt='新任务：修复代码')
+            self.assertIn(first['release'] + '/workflow/guard.py', str(receipt))
+            self.assertIn(first['release'] + '/skills/codex-workflow/references/grillme.md', str(receipt))
+            denial = event('PreToolUse', tool_name='exec_command', tool_input={'cmd': 'printf probe'})
+            self.assertIn('GrillMe', denial['hookSpecificOutput']['permissionDecisionReason'])
+            install.rollback(home, result['backup'])
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_workflow_hooks_cover_guard_imports(self):
+        loaded = subprocess.check_output([sys.executable, '-B', '-c',
+            "from workflow import guard; import sys; "
+            "print(*(m.__file__ for k,m in sys.modules.items() if k == 'workflow' or k.startswith('workflow.')), sep='\\n')"],
+            cwd=ROOT, text=True)
+        inputs = install.guard_inputs(install.payload())
+        for module in loaded.splitlines():
+            self.assertIn(Path(module).resolve().relative_to(ROOT).as_posix(), inputs)
+
+    def test_workflow_hooks_review_changed_inputs(self):
+        for name in ('workflow/grillme.py', 'schemas/requirements.schema.json', 'bin/ocr',
+                     'skills/codex-workflow/references/grillme.md', 'python', 'timeout'):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as td, patch.object(install, 'probe_ocr'):
+                home = self.home(td)
+                first = install.install(home, workflow_hooks=True)
+                path = home / '.codex/hooks.json'
+                document = json.loads(path.read_bytes())
+                handler = document['hooks']['Stop'][0]['hooks'][0]
+                upgraded = install.payload()
+                if name == 'python':
+                    handler['command'] = shlex.join(['/different/python', *shlex.split(handler['command'])[1:]])
+                elif name == 'timeout':
+                    handler['timeout'] += 1
+                else:
+                    upgraded[name] = upgraded.get(name, b'') + b'\n'
+                path.write_text(json.dumps(document))
+                with patch.object(install, 'payload', return_value=upgraded):
+                    result = install.install(home, ocr=('bin/ocr', b'\n') if name == 'bin/ocr' else None)
+                self.assertTrue(any('Review hook trust again' in w for w in result['warnings']))
+                self.assertEqual(result['guard_release'], result['release'])
+                if name not in ('python', 'timeout'):
+                    self.assertNotEqual(result['guard_release'], first['release'])
+                for event in install.GUARD_EVENTS:
+                    actual = json.loads(path.read_bytes())['hooks'][event][0]['hooks'][0]
+                    self.assertEqual(shlex.split(actual['command'])[:2], [
+                        str(Path(sys.executable).resolve()), result['release'] + '/workflow/guard.py'])
+
+    def test_workflow_hooks_refuse_damaged_pinned_release(self):
+        for damage in ('source', 'extra', 'manifest', 'symlink', 'cache', 'same-release', 'settings'):
+            with self.subTest(damage=damage), tempfile.TemporaryDirectory() as td:
+                home = self.home(td)
+                old = Path(install.install(home, workflow_hooks=True)['release'])
+                path = home / '.codex/hooks.json'
+                before = path.read_bytes()
+                if damage == 'source':
+                    (old / 'workflow/guard.py').write_text('changed')
+                elif damage in ('extra', 'same-release', 'settings'):
+                    (old / 'workflow/json.py').touch()
+                    if damage == 'settings':
+                        doc = json.loads(before)
+                        doc['hooks']['Stop'][0]['hooks'][0]['timeout'] += 1
+                        before = json.dumps(doc).encode()
+                        path.write_bytes(before)
+                elif damage == 'cache':
+                    source = old / 'workflow/grillme.py'
+                    cache = Path(py_compile.compile(str(source), doraise=True))
+                    code = compile('value = 1', str(source), 'exec')
+                    cache.write_bytes(cache.read_bytes()[:16] + marshal.dumps(code))
+                elif damage == 'manifest':
+                    (old / 'release.json').write_text('{"files":{},"files":{}}')
+                else:
+                    (old / 'workflow/extra').symlink_to(home)
+                upgraded = install.payload()
+                if damage not in ('same-release', 'settings'):
+                    upgraded['tools.py'] += b'\n'
+                with patch.object(install, 'payload', return_value=upgraded), self.assertRaises(ValueError):
+                    install.install(home)
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_workflow_hooks_refuse_nonexecutable_old_ocr(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(install, 'probe_ocr'):
+            home = self.home(td)
+            ocr = ('bin/ocr', b'fixture')
+            old = Path(install.install(home, workflow_hooks=True, ocr=ocr)['release'])
+            (old / 'bin/ocr').chmod(0o600)
+            upgraded = install.payload(ocr=ocr)
+            upgraded['tools.py'] += b'\n'
+            with patch.object(install, 'payload', return_value=upgraded), self.assertRaisesRegex(ValueError, 'OCR'):
+                install.install(home, ocr=ocr)
+
+    def test_workflow_hooks_refuse_duplicate_or_unexpected_groups(self):
+        for name in ('Stop', 'SessionEnd'):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as td:
+                home = self.home(td)
+                install.install(home, workflow_hooks=True)
+                path = home / '.codex/hooks.json'
+                data = json.loads(path.read_bytes())
+                data['hooks'].setdefault(name, []).append(data['hooks']['Stop'][0])
+                before = json.dumps(data).encode()
+                path.write_bytes(before)
+                with self.assertRaisesRegex(ValueError, 'Unexpected or duplicate'):
+                    install.install(home)
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_workflow_hooks_recheck_pinned_release_on_deploy(self):
+        for change in ('hooks', 'guard', 'restore'):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as td:
+                home = self.home(td)
+                old = Path(install.install(home, workflow_hooks=True)['release'])
+                config = home / '.codex/config.toml'
+                before = config.read_bytes()
+                target = config.with_name('hooks.json') if change == 'hooks' else old / 'workflow/guard.py'
+                deploy = install.deploy_release
+                def race(*args):
+                    deploy(*args)
+                    target.write_bytes(b'concurrent')
+                upgraded = install.payload()
+                upgraded['tools.py'] += b'\n'
+                if change == 'restore':
+                    with patch.object(install, 'payload', return_value=upgraded.copy()):
+                        release = Path(install.install(home)['release'])
+                    release.rename(home / 'moved')
+                    before = config.read_bytes()
+                with (patch.object(install, 'payload', return_value=upgraded),
+                      patch.object(install, 'deploy_release', side_effect=race), self.assertRaises(ValueError)):
+                    install.install(home)
+                self.assertEqual(config.read_bytes(), before)
+                self.assertEqual(target.read_bytes(), b'concurrent')
+
     def test_workflow_hooks_default_upgrade_updates_command_and_reports_trust(self):
         with tempfile.TemporaryDirectory() as td:
             home = self.home(td)
@@ -256,7 +414,7 @@ class InstallerTests(unittest.TestCase):
             trust = '\n[hooks.state."session_start:0:0"]\ntrusted_hash = "test-trust"\n'
             config.write_text(config.read_text() + trust)
             upgraded = install.payload()
-            upgraded['tools.py'] += b'\n# Upgrade fixture\n'
+            upgraded['workflow/guard.py'] += b'\n# Upgrade fixture\n'
             with patch.object(install, 'payload', side_effect=lambda *_: upgraded.copy()):
                 result = install.install(home)
                 self.assertEqual(install.install(home)['status'], 'UNCHANGED')
