@@ -43,6 +43,16 @@ Example (within one requirement):
 
 Review requirement-to-task-to-acceptance coverage and whether the examples distinguish the intended behavior from a plausible wrong implementation. Schema validation establishes shape and explicit blockers only. It does not parse natural language for correctness, prove that an example is complete, authenticate a cited source, or replace independent review and real tests.
 
+## Task and example links
+
+In a portable contract, each requirement is a rule. Use its source, clarification examples and assumptions. The installed example `examples/contract.mapped.json` demonstrates a shared lookup with two observable behaviors. Optional fields work as follows.
+
+- Task `depends_on` lists prerequisite task IDs. Order in the file is immaterial. Cycles, duplicate links, self references and missing targets are rejected.
+- Adding task `acceptance` enables explicit ownership across the plan. Reference every AC from at least one task. Each owner covers exactly its own requirements. A shared prerequisite can omit the field when downstream behavior checks cover its requirements.
+- Adding AC `examples` enables explicit coverage of all declared examples. Reference local IDs from the AC's own requirement. Leave the field off an AC that needs no example. No duplicate IDs in a link list.
+
+For example, use an existing policy to decide whether a different payload under a reused key is a conflict. Record the conflict example, a replay of the original payload and the preservation of the original receipt. Verify both behaviors through the service boundary. They can share the lookup dependency. An unresolved policy choice stays open until confirmed.
+
 ## Optional source and change report
 
 Portable requirements also accept `original_source` with `reference`, exact `quote` and the SHA256 of its UTF-8 bytes; a distinct `intent` string; and `non_goals` / `forbidden_changes` arrays. These fields affect the existing semantic contract ID. The digest checks quote integrity, not authorship or approval. Keep native repository issue/spec formats authoritative.

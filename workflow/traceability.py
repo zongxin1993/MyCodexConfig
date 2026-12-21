@@ -81,6 +81,29 @@ def _mapped_tests(contract, policy, root, evidence, manifest):
     return mapped
 
 
+def behavior_changes(baseline, current):
+    """Expose both ends of deleted and rebound links without judging equivalence."""
+    def inventory(contract):
+        tasks = {task['id']: task for task in contract['plan']['tasks']}
+        criteria = {}
+        examples = {}
+        for ac in contract['plan']['acceptance']:
+            owners = sorted(k for k, t in tasks.items() if ac['id'] in t.get('acceptance', []))
+            criteria[ac['id']] = dict(ac, tasks=owners)
+        for req in contract['requirements']:
+            for ex in req.get('clarification', {}).get('examples', []):
+                links = sorted(k for k, ac in criteria.items() if ac['requirement'] == req['id']
+                               and ex['id'] in ac.get('examples', []))
+                examples[req['id'] + '/' + ex['id']] = dict(ex, acceptance=links)
+        return dict(tasks=tasks, acceptance=criteria, examples=examples)
+
+    old, new = inventory(baseline), inventory(current)
+    return {kind: {key: {'before': old[kind].get(key), 'after': new[kind].get(key)}
+                   for key in sorted(old[kind].keys() | new[kind].keys())
+                   if old[kind].get(key) != new[kind].get(key)}
+            for kind in old}
+
+
 def build_report(baseline, current, policy, *, root=None, evidence=None, test_manifest=None):
     """Compare contracts; invalid/stale evidence is an error, never a partial PASS.
 
@@ -121,10 +144,16 @@ def build_report(baseline, current, policy, *, root=None, evidence=None, test_ma
                 coverage = 'TEST_PASS' if all(t['status'] == 'PASS' for t in tests) else 'TEST_FAIL_OR_SKIP'
             criteria.append({'id': ac['id'], 'lane': ac['lane'], 'coverage': coverage,
                              'tests': [dict(t) for t in tests]})
+            if 'examples' in ac:
+                criteria[-1]['examples'] = list(ac['examples'])
+            owners = [task['id'] for task in current['plan']['tasks'] if ac['id'] in task.get('acceptance', [])]
+            if owners:
+                criteria[-1]['tasks'] = owners
         rows.append({'id': rid, 'tasks': [t['id'] for t in current['plan']['tasks'] if rid in t['requirements']],
                      'acceptance': criteria})
     return {'version': 1, 'scope': 'declared-test-mapping', 'approval_verified': False,
             'semantic_correctness_verified': False, 'contract_id': contract_id(current),
+            'changes': behavior_changes(baseline, current),
             'delta': {'added': sorted(after.keys() - before.keys()),
                       'modified': sorted(rid for rid in before.keys() & after.keys() if before[rid] != after[rid]),
                       'removed': sorted(before.keys() - after.keys())},

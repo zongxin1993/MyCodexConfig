@@ -4,6 +4,16 @@ If a development request was not recognized in an idle or verified session, ask 
 
 For every substantive development task with MCC on, investigate the user's exact request, existing decisions, repository rules and source before planning. Use this bundled procedure independently of external skills. Analyze scope, constraints, non-goals, acceptance and failure boundaries. Present the result to the user even if nothing remains ambiguous. Without trusted hooks do the same analysis in conversation and report enforcement unverified.
 
+## Example Mapping
+
+For a rule with competing interpretations, start with the source and an example whose observable result differs between them. Include an invariant such as keeping the original receipt. Investigate existing policy first. Ask a question only if the distinction affects the task and remains unresolved. Keep one record. Reuse the same IDs in the plan and the review.
+
+Native projects can add a `rules` array to the existing analysis when useful. Each entry has a unique ID, a source from `sources`, a statement, and examples with IDs local to the rule. Optional `questions` reference actual Q IDs from this record. Optional `invariants` list preserved behavior. With no unresolved questions keep the clear-case route. Existing records need no additional fields.
+
+    {"id":"R-replay","source":"Retry policy §2","statement":"Replay identical requests","invariants":["Charge once"],"questions":["Q1"],"examples":[{"id":"same","kind":"positive","given":"K stored A","when":"Submit K and A","then":"Return the original receipt"}]}
+
+In this example Q1 asks about K with a different payload. After a direct decision add a distinguishing example for that input using the actual outcome. Never assume rejection or overwrite. Question status comes only from the existing rounds. Use positive, negative or boundary as the example kind. In portable projects keep examples in the requirement's clarification and refer to their IDs during analysis. Avoid copying the same examples into two files.
+
 ## Guard protocol
 
 1. In an active task run a standalone `cat <absolute release path to this file>` from the Guard receipt. Use an ordinary local shell without a pipe. Check `status` for grill.task. If idle, request an explicit New task prompt. Bind the linked worktree. Use the receipt's interpreter, helper, session and state directory for every action.

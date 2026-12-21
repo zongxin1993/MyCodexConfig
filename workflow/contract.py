@@ -1,3 +1,4 @@
+from graphlib import CycleError, TopologicalSorter
 import hashlib
 import json
 from .schema import check
@@ -9,6 +10,56 @@ def digest(value):
 def contract_id(contract):
     """Approval provenance is appended later; semantic changes invalidate reviews."""
     return digest({k: contract[k] for k in ('version', 'requirements', 'plan')})
+
+def validate_behavior_links(reqs, plan):
+    """Check each optional mapping end to end. No text interpretation or new gate."""
+    errors = []
+    tasks = {task['id']: task for task in plan['tasks']}
+    criteria = {ac['id']: ac for ac in plan['acceptance']}
+    dependencies = {key: task.get('depends_on', []) for key, task in tasks.items()}
+    for key, deps in dependencies.items():
+        if len(set(deps)) != len(deps) or key in deps or set(deps) - tasks.keys():
+            errors.append(key + ': invalid or duplicate task dependency')
+    if errors:
+        return errors
+    try:
+        order = list(TopologicalSorter(dependencies).static_order())
+    except CycleError as exc:
+        return ['task dependency cycle: ' + ' -> '.join(exc.args[1])]
+
+    if any('acceptance' in t for t in tasks.values()):
+        mapped = set()
+        consumers = {key: set() for key in tasks}
+        for key in reversed(order):
+            task = tasks[key]
+            refs = task.get('acceptance', [])
+            if len(refs) != len(set(refs)) or set(refs) - criteria.keys():
+                errors.append(key + ': unknown or duplicate acceptance')
+                continue
+            mapped.update(refs)
+            # A shared prerequisite can delegate checks to downstream behavior.
+            covered = {criteria[ref]['requirement'] for ref in refs} if refs else consumers[key]
+            required = set(task['requirements'])
+            if not required <= covered or (refs and covered != required):
+                errors.append(key + ': acceptance coverage differs from task requirements')
+            for parent in dependencies[key]:
+                consumers[parent].update(covered, consumers[key])
+        for missing in sorted(criteria.keys() - mapped):
+            errors.append(missing + ': no owning task')
+
+    if any('examples' in ac for ac in criteria.values()):
+        examples = {(r['id'], e['id']) for r in reqs for e in r.get('clarification', {}).get('examples', [])}
+        assigned = set()
+        for key, ac in criteria.items():
+            refs = ac.get('examples', [])
+            scoped = {(ac['requirement'], ref) for ref in refs}
+            if len(scoped) != len(refs) or not scoped <= examples:
+                errors.append(key + ': duplicate or unknown example for ' + ac['requirement'])
+            assigned.update(scoped)
+        for rid, eid in sorted(examples - assigned):
+            errors.append(rid + '/' + eid + ': example has no acceptance')
+    return errors
+
 
 def validate_contract(contract, policy, approved=True):
     errors = check(contract, 'contract') + check(policy, 'policy')
@@ -52,5 +103,7 @@ def validate_contract(contract, policy, approved=True):
     for unknown in plan['unknowns']:
         if unknown['critical'] and not unknown['resolved']:
             errors.append('Unresolved critical fact: ' + unknown['question'])
+    if not errors:
+        errors.extend(validate_behavior_links(reqs, plan))
     # Every referenced lane is mandatory, irrespective of its optional label.
     return errors

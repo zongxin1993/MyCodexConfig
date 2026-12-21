@@ -189,6 +189,49 @@ class GuardTests(unittest.TestCase):
         self.assertNotIn('approved', self.state())
         self.assertNotEqual(self.action('plan')['plan_hash'], old)
 
+    def test_grill_rule_mapping(self):
+        self.action('bind')
+        data = self.grill_read()
+        example = dict(id='retry', kind='positive', given='Saved key K', when='Repeat K with same body',
+                       then='Return original result')
+        rule = dict(id='R1', statement='Duplicate request handling', source='API policy',
+                    invariants=['No duplicate charges'], examples=[example])
+        data.update(sources=['API policy'], rules=[rule])
+        for bad in ([], [rule, rule], [dict(rule, source='other')], [dict(rule, examples=[])],
+                    [dict(rule, examples=[example, example])], [dict(rule, invariants=[''])],
+                    [dict(rule, examples=[dict(example, then='')])], [dict(rule, questions=['Q1'])]):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'GrillMe'):
+                self.grill(dict(data, rules=bad))
+        self.assertTrue(self.grill(data)['complete'])
+        data.pop('clear')
+        rule['questions'] = ['Q1']
+        item = dict(questions=[dict(id='Q1', question='Same key, different body?',
+                                   recommendation='Reject', reason='Avoid mistaken charges')])
+        data['rounds'].append(item)
+        first = self.grill(data)
+        self.assertFalse(first['complete'])
+        for ids in (['Q1', 'Q1'], ['Q2']):
+            with self.assertRaisesRegex(ValueError, 'GrillMe'):
+                self.grill(dict(data, rules=[dict(rule, questions=ids)]))
+        rule['statement'] = 'Same key retry behavior'
+        pending = self.grill(data)
+        self.assertNotEqual(first['digest'], pending['digest'])
+        self.assertEqual(first['waiting'], pending['waiting'])
+        self.event('UserPromptSubmit', prompt='答 ' + pending['waiting'] + ' Q1=Reject')
+        item.update(receipt=self.action('status')['grill']['receipt'],
+                    answers=dict(Q1=dict(status='RESOLVED', decision='Reject')))
+        rule['examples'].append(dict(example, id='conflict', kind='negative',
+                                     when='Repeat K with changed body', then='Reject'))
+        self.assertTrue(self.grill(data)['complete'])
+        (self.wt / '.quality/plan.md').write_text('Reject conflicts')
+        (self.wt / '.quality/checks.json').write_text('[["git","status"]]')
+        old = self.action('plan')['plan_hash']
+        self.event('UserPromptSubmit', prompt='approve plan ' + old)
+        example['then'] = 'Return original receipt'
+        self.grill(data)
+        self.assertNotIn('approved', self.state())
+        self.assertNotEqual(self.action('plan')['plan_hash'], old)
+
     def test_grill_rounds(self):
         self.action('bind')
         data = self.grill_read()

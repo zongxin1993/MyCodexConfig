@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "requirements": [
+    {
+      "id": "R-replay",
+      "source": "Example policy for retrying a request, same key and payload",
+      "statement": "Return the first result without writing again.",
+      "required": true,
+      "clarification": {
+        "examples": [
+          {"id": "same", "kind": "positive", "given": "K stored A with receipt 7", "when": "Submit K and A again", "then": "Return receipt 7 and keep one entry"}
+        ]
+      }
+    },
+    {
+      "id": "R-conflict",
+      "source": "Example policy for retrying a request, same key with changed payload",
+      "statement": "Reject conflicting payloads without overwriting the first result.",
+      "required": true,
+      "clarification": {
+        "examples": [
+          {"id": "changed", "kind": "negative", "given": "K stored A with receipt 7", "when": "Submit K and B", "then": "Reject the conflict and preserve receipt 7"}
+        ]
+      }
+    }
+  ],
+  "plan": {
+    "risk": "medium",
+    "tasks": [
+      {"id": "lookup", "requirements": ["R-replay", "R-conflict"]},
+      {"id": "repeat", "requirements": ["R-replay"], "depends_on": ["lookup"], "acceptance": ["AC-repeat"]},
+      {"id": "conflict", "requirements": ["R-conflict"], "depends_on": ["lookup"], "acceptance": ["AC-conflict"]}
+    ],
+    "acceptance": [
+      {"id": "AC-repeat", "requirement": "R-replay", "examples": ["same"], "criterion": "When the same payload is retried under K, the service shall return receipt 7 and keep one entry.", "lane": "tests"},
+      {"id": "AC-conflict", "requirement": "R-conflict", "examples": ["changed"], "criterion": "If the payload differs under K, then the service shall reject it and preserve receipt 7.", "lane": "tests"}
+    ],
+    "architecture": [
+      {"id": "ARCH-1", "statement": "The request handler uses the storage lookup interface.", "lane": "tests"}
+    ],
+    "unknowns": []
+  },
+  "approvals": {"design": "PENDING", "plan": "PENDING", "simulated": false}
+}

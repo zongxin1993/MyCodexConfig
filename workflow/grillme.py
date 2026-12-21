@@ -6,6 +6,8 @@ import re
 import secrets
 import shlex
 
+from .schema import SCHEMAS, validate
+
 GUIDE = Path('skills/codex-workflow/references/grillme.md')
 FIELDS = {'task', 'goal', 'scope', 'sources', 'constraints', 'acceptance', 'failure', 'rounds'}
 
@@ -78,6 +80,30 @@ def close_round(info, item):
         del info[key]
 
 
+def validate_rules(rules, sources, question_ids):
+    """Use the existing example vocabulary without requiring a portable contract."""
+    require(isinstance(rules, list) and rules, 'expected rules')
+    fields = json.loads((SCHEMAS / 'requirements.schema.json').read_text())['items']['properties']
+    examples = fields['clarification']['properties']['examples']
+    required = {'id', 'source', 'statement', 'examples'}
+    seen = set()
+    for rule in rules:
+        require(isinstance(rule, dict) and required <= rule.keys() <= required | {'questions', 'invariants'},
+                'invalid rule fields')
+        key = rule['id']
+        require(not validate(key, fields['id']) and key not in seen, 'invalid or duplicate rule ID')
+        seen.add(key)
+        require(nonempty(rule['statement']) and rule['source'] in sources, 'missing statement or unknown source')
+        require(not validate(rule['examples'], examples), 'invalid examples for ' + key)
+        ids = [ex['id'] for ex in rule['examples']]
+        require(len(ids) == len(set(ids)), 'duplicate example ID for ' + key)
+        for name in ('invariants', 'questions'):
+            values = rule.get(name, [])
+            require(isinstance(values, list) and all(map(nonempty, values))
+                    and len(set(values)) == len(values), 'invalid ' + name + ' for ' + key)
+        require(set(rule.get('questions', [])) <= question_ids, 'unknown question for ' + key)
+
+
 def register(state, path, data):
     info = state.get('grill', {})
     if info and info.get('version') != VERSION:
@@ -86,10 +112,12 @@ def register(state, path, data):
     require(isinstance(data, dict) and data.get('task') == info['task'], 'wrong task')
     rounds = data.get('rounds')
     require(isinstance(rounds, list) and len(rounds) <= 100, 'invalid rounds')
-    require(data.keys() == (FIELDS if rounds else FIELDS | {'clear'}), 'missing or unexpected fields')
-    require(all(nonempty(data[k]) for k in data.keys() - {'rounds', 'sources'}), 'blank field')
+    require(data.keys() - {'rules'} == (FIELDS if rounds else FIELDS | {'clear'}), 'missing or unexpected fields')
+    require(all(nonempty(data[k]) for k in data.keys() - {'rounds', 'sources', 'rules'}), 'blank field')
     sources = data['sources']
     require(isinstance(sources, list) and sources and all(map(nonempty, sources)), 'missing sources')
+    # A rejected mapping must not partially close a pending round.
+    info = dict(info, history=info['history'].copy(), used=info['used'].copy())
     history = info['history']
     require(len(rounds) >= len(history) and
             all(fingerprint(item) == saved for item, saved in zip(rounds, history)), 'history changed')
@@ -99,9 +127,8 @@ def register(state, path, data):
         item = remaining[0]
         require(isinstance(item, dict) and fingerprint(item.get('questions')) == info['questions'],
                 'pending questions changed')
-        if set(item) == {'questions'} and len(remaining) == 1:
-            return
-        close_round(info, item)
+        if set(item) != {'questions'} or len(remaining) != 1:
+            close_round(info, item)
         remaining = remaining[1:]
     if remaining:
         item = remaining[0]
@@ -109,7 +136,11 @@ def register(state, path, data):
                 'register one unanswered round at a time')
         ids = validate_questions(info, item['questions'])
         info.update(waiting=secrets.token_hex(5), questions=fingerprint(item['questions']), pending=ids)
+    if 'rules' in data:
+        known = set(info['used']).union(info.get('open', {}), info.get('pending', {}))
+        validate_rules(data['rules'], sources, known)
     info.update(file=str(path), digest=fingerprint(data))
+    state['grill'] = info
 
 
 def parse_answers(body, pending):

@@ -6,6 +6,8 @@ Managed-By: MyCodexConfig
 
 # Isolated implementation
 
+Follow the approved example through each slice. For a defect record the same failing assertion before and after repair and keep a previously passing regression green. For a new capability check the observable missing behavior and its delivery. For a pure refactor compare before and after on identical inputs. Verify a shared dependency through its consumers. Record the command, source, actual exercised checks, skip count and outcome. A missing tool, timeout, skipped case or empty run gives no reproduction evidence. Explain any changed assertion, tolerance or exclusion and preserve the approved behavior.
+
 - Read the approved plan and repository rules. Show `[实施｜进行中]` and actual directory. Detect isolation with native Git facts or `python3 @RUNTIME@/tools.py worktree --root <cwd>`. Prefer native worktree tools if creation is needed. Never silently implement in the primary checkout after a cancellation/denial.
 - Source checkout access is read-only. Use Codex's native file tools and sandbox; do not add the source as a writable root to read it. A Git worktree shares Git metadata, not arbitrary source write permission.
 - Locate files with `rg --files`, then narrow literal `rg -n -F -- <query> <paths>`. Avoid recursive grep/find shell pipelines and repeated rediscovery. Preserve limits/partial results; zero matches do not prove absence. These are native shell commands, not unavailable OpenCode execution_search tools.

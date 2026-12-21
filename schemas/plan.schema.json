@@ -27,6 +27,21 @@
               "pattern": "[A-Za-z][A-Za-z0-9_.-]*"
             },
             "minItems": 1
+          },
+          "depends_on": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "[A-Za-z][A-Za-z0-9_.-]*"
+            }
+          },
+          "acceptance": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "[A-Za-z][A-Za-z0-9_.-]*"
+            },
+            "minItems": 1
           }
         },
         "required": [
@@ -57,6 +72,14 @@
           "lane": {
             "type": "string",
             "pattern": "[A-Za-z][A-Za-z0-9_.-]*"
+          },
+          "examples": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "[A-Za-z][A-Za-z0-9_.-]*"
+            },
+            "minItems": 1
           }
         },
         "required": [

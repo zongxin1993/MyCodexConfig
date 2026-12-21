@@ -6,11 +6,19 @@
 
 可信 Guard 会检查规程读取、任务记录和逐轮答复关联。澄清内容变化后需重新登记计划、审批和审查。旧任务也需要补齐记录。独立审查负责核对答复含义和遗漏。未启用可信 hooks 时只能按指引执行，无法证明门禁生效。只读问答和关闭 MCC 的会话免除该流程。
 
+## 从需求示例到验收
+
+有多种合理解释时，用一个能区分结果的例子澄清。例如同一请求键换了内容，究竟要拒绝还是覆盖，先查现有规则再决定是否提问。原生项目可在已有 GrillMe 记录里按需使用 `rules`。可移植项目沿用 `clarification.examples`。[示例契约](examples/contract.mapped.json) 中两个行为任务复用查询逻辑，通过 `depends_on`、`acceptance` 和 `examples` 关联任务、验收和例子。旧格式仍然可用。
+
+用 `python3 -m workflow.traceability --baseline old.json --current new.json --policy examples/project-quality.python.json` 查看任务、验收、示例及引用变化。核对变更前后的实际覆盖，区分等价替换和降低要求。整组通过不会自动标记单条验收通过。
+
 ## 离线评测与技能对照
 
 运行 `bash evals/run_ci.sh mock` 需要 Promptfoo 和 Python。离线组要求四题的正负样本逐一配对，不能用执行崩溃充当负样本。题目和固定评分规则在 [evals](evals/) 中，检查 CSV 和日志行为、指定源码的审查证据及 Spec Kit 原文。固定样题只覆盖约定的表达，无法保证任意自然语言语义正确。
 
 手动触发的 A/B 组比较 Codex 加载 MCC 技能前后的表现，不含完整 Guard。两组均使用 Codex 的 workspace-write 沙箱。Spec Kit 桥接脚本复制到临时目录，评分器从仓库读取原始规格。先验证两组任务和试次匹配，按题计算试次均值再等权汇总。重复运行使用从 0 开始的 repeatIndex，缺失、重复、执行异常或均值退化会阻塞。真实模型评测和 Desktop 实测需要单独报告。
+
+用 `python3 scripts/evaluate_history.py --calibrate` 回放三个真实工程任务。见[历史任务与候选对照](docs/validation/engineering-history.md)。校准能验证评分方法，模型效果需要单独收集真实候选。
 
 ## 会话开关
 
