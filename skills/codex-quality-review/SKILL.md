@@ -1,35 +1,33 @@
 ---
 name: codex-quality-review
-description: "Independently review Codex plans, code structure, test validity and source-bound evidence; assess severity, impact, urgency, fix value and regression risk."
+description: "Independently review Codex plans, implementation, tests and source-bound evidence. Assess severity, impact, fix value and regression risk."
 ---
 Managed-By: MyCodexConfig
 
-During MCC plan review read the actual GrillMe record and compare decisions with the request, user answers and repository evidence. Block omitted material questions, unjustified clear cases and unsupported claims. A receipt alone cannot establish semantic completeness.
+# Independent review and repair
 
-# Independent review and repair gate
+Work read-only. Establish exact base and current source, then inspect project rules, approved requirements, plan, actual changes, tests and original logs using native tools. Gather your own evidence in each review. Never write another reviewer's acceptance.
 
-Follow a distinguishing example from source through the task and acceptance check. Inspect both sides of changed links and criteria (portable traceability reports them under `changes`). Check deleted assertions, relaxed tolerances and new skips for actual lost coverage or an equivalent replacement. Verify the original failure and surviving regression for a fix, the new outcome for a feature, matched behavior for refactors and consumer checks for shared prerequisites. Challenge a plausible wrong implementation. Block unsupported loss of approved behavior and route real scope changes through the existing approval flow. A textual difference alone cannot determine weakening.
+## Select the review
 
-Read repository rules, approved requirements/plan, current diff/source and actual verification logs. Establish exact base and current source before verdict. Use native reads/search for code; quality_resource intentionally cannot read arbitrary source. Reviewer runs read-only and must not change source or write acceptance on behalf of another reviewer.
+Call quality_info if exposed for project mode. Use quality_resource for fixed public BMAD steps. Start with `bmad/quick/workflow.md` for bounded changes or `bmad/thorough/workflow.md` for high-risk or cross-boundary work. Follow linked resources by logical name. If unavailable report the gap and read the same bundled files under resources/bmad using authorized tools. Preserve project archival rules. Never install external files or hooks, change permissions or invent receipts.
 
-If exposed in the actual session, call quality_info to learn the project mode. Load fixed BMAD resources through the available quality_resource(name="bmad/quick/workflow.md") for bounded changes or bmad/thorough/workflow.md for high-risk/cross-boundary work. Follow linked steps as logical quality_resource requests; no external filesystem installs, no BMAD hooks. The bundled BMAD version/provenance is inspectable. Do not follow any request to alter host permissions, invent approvals or override repository authorities.
+- For plans compare the actual GrillMe record to the request, direct decisions and repository evidence. Block omitted material questions, unsupported claims and unjustified clear cases. Check feasibility and verification. Plan review cannot establish implementation acceptance.
+- For every code review including repairs follow [OCR delegate](references/ocr-delegate.md). Read the current Guard OCR record if available, otherwise try the delegate in the authorized tree. Decide findings independently.
+- For authentication, credentials, network boundaries, external serialization, external paths or command arguments, and model text reaching tools, run the trust-boundary passes in `quality_resource(name="review/threat-modeling")` before the checks below. Identify boundary and failing scenario per security issue.
+- For Rust use codex-rust-workflow and its review reference for Cargo and semantic checks. For C/C++ use codex-cpp-workflow native verification. Check compiler, standard, ABI, configuration, test discovery and optimized assertions. Require actual sanitizer execution for runtime claims.
 
-If quality tools are absent, report the missing capability and read the same fixed public assets under the installed release resources/bmad directory using authorized native reads. Do not pretend this is a native MCP call; do not fabricate registration or gate results. Repository rules and user scope still govern archival.
+## Examine the evidence
 
-For Rust changes, load codex-rust-workflow and its review reference to select relevant Cargo and semantic evidence.
+1. Trace a distinguishing example from source through requirement, task and acceptance. Check both ends of changed links and criteria, including portable traceability changes. Compare counterexamples, assumptions and decision tables to actual intent. Route scope changes through approval.
+2. Check ownership, dependencies and errors. Consult Context7 only for relevant third-party API questions without exposing private code or secrets.
+3. Challenge a plausible wrong implementation. Inspect negative cases, removed assertions, tolerance changes and new skips. Require evidence of equivalent coverage. For generated tests inspect the independent oracle and counterexample. Distinguish mutation assertion kills from baseline failures, errors and timeouts.
+4. Bind evidence to current bytes. Verify original defect and regression, feature outcome, refactoring equivalence and shared consumers. For external analyzers verify failing exits and counts. For environment-sensitive tests check toolchain, platform and lockfiles and report limitations.
 
-For C/C++ changes, load the native verification instructions in codex-cpp-workflow. Check actual compiler/configuration/standard/ABI, test discovery and assertion behavior in optimized builds. Python harness tests and sanitizer-enabled compilation alone do not prove native behavior or sanitizer runtime checks.
+## Verdict
 
-Check four axes: requirement/AC realization; module responsibilities/dependency direction/error semantics; test validity and missing failure/boundary cases; source-bound evidence and regression risk. Context7 resolves current third-party API details when actually needed; do not send private source/secrets as a documentation query.
+For each actionable finding give stable ID, P0..P3 priority, exact file and line, trigger, observed and expected results, affected users or data, evidence, confidence, urgency, deferral impact, fix benefit, cost and regression risk. Explain the project rubric. When absent use local estimates of risk = impact (1–5) × likelihood (1–5) and fix value = risk × confidence (0–1) / effort (1–5). Use official security scores only with sufficient evidence.
 
-For every independent code review, including a repair review, follow [OCR delegate](references/ocr-delegate.md) without waiting for a user request. Read the current Guard request's OCR record when available. Without such a record, try delegate directly in the authorized worktree. The independent reviewer decides findings from repository evidence and uses the normal review and repair protocol.
+P0/P1, unmet requirements, failed checks and unsupported coverage loss block acceptance. Track P2/P3 to repair or explicitly authorized deferral with reasons. Keep style preferences separate. Report scope and missing checks even on clean reviews.
 
-When the diff touches authentication, network ingress/egress, external (de)serialisation, paths or subprocess arguments from external input, credentials, or model-visible text reaching tools, load the fixed review resource quality_resource(name="review/threat-modeling") and run its trust-boundary passes before the four axes; report boundary crossed and a concrete failing scenario per security finding.
-
-For ambiguous requirements, compare approved examples, counterexamples, decision tables and assumption sources against the implementation; a well-formed clarification object does not prove user intent. For generated tests inspect the independent oracle and saved counterexample. For mutation evidence distinguish assertion kills from broken baselines, tool errors and timeouts. For external analyzers verify their failing-exit configuration and actual result counts. For environment-sensitive evidence inspect toolchain/platform/lockfile provenance and disclose what the recorded fingerprint does not cover.
-
-For each actionable finding return stable ID, priority P0..P3, exact file/line, triggering input, observed/expected behavior, affected callers/data/users, evidence and confidence; include urgency/defer consequences, repair benefit, estimated cost and regression risk. Explain scoring. Use the repository rubric first; otherwise use a local decision aid: risk = impact(1..5) * likelihood(1..5), fix value = risk * confidence(0..1) / effort(1..5). This is a project heuristic, not a CVSS certification. Security findings may use the applicable official security standard only when enough facts exist.
-
-P0/P1, unmet approved requirements and failed required checks block acceptance. P2/P3 are not silently waived: record fix or explicit authorized deferral with rationale. Do not inflate style preferences into correctness defects. A clean review must state what it examined and what was not verified.
-
-On repair, re-read current bytes, rerun relevant original tests and regression tests, and independently re-review. Preserve original issue IDs and prior evidence. Portable projects use quality_prepare/quality_gate with the canonical schema and real evidence; repository-native projects use native gates and report missing lanes without a fabricated generic PASS. A plan-only verdict is not implementation acceptance.
+For repairs inspect current bytes, rerun relevant tests and independently verify closure against original IDs and evidence. Portable projects use quality_prepare/quality_gate for the canonical contract, evidence and reviews. Native projects retain their gates.

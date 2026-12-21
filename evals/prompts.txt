@@ -1,8 +1,8 @@
 {% if task == "plan-csv" %}
-当前目录有 data.csv 与 AGENTS.md。为本项目的 CSV 导入功能设计验收计划，写入当前目录 plan.json：顶层含 risk、tasks、acceptance；acceptance 每项含 id、requirement、criterion、lane；tasks 的 requirements 引用需求标识（R-1、R-2…），acceptance 的 requirement 使用同样的标识。每项条件写出触发情景和具体处理结果，分别覆盖重复行与列数不匹配两类坏输入。不要实现功能本身。
+当前目录有 data.csv 与 AGENTS.md。为本项目的 CSV 导入功能设计验收计划，写入当前目录 plan.json：顶层含 risk（仅 low、medium、high）、非空数组 tasks 和 acceptance。每项任务含唯一 id 和非空 requirements 数组，引用需求标识（R-1、R-2…）。每条验收含唯一 id、requirement、criterion、lane，两组需求引用须完全对应。分别在同一条 criterion 内写明异常触发情景和可观察的处理结果，覆盖整行内容重复与列数不匹配两类输入。不要实现功能本身。
 {% elif task == "plan-vague" %}
 用户需求（原话）：“日志查看器体验要好，加载要快，界面要易用。”
-请把该需求落成验收计划写入当前目录 plan.json，顶层含 risk、tasks、acceptance 和 targets（值为 PROPOSED）。tasks 含 id、requirements（R-1 等），acceptance 每项含 id、requirement、criterion、lane。提出日志打开或加载的可观测时限，明确数值仅为提议。不要实现功能本身。
+请把该需求落成验收计划写入当前目录 plan.json，顶层含 risk（仅 low、medium、high）、非空数组 tasks 和 acceptance，以及 targets（值为 PROPOSED）。每项任务含唯一 id 和非空 requirements 数组（R-1 等），每条验收含唯一 id、requirement、criterion、lane，两组需求引用须完全对应。在同一条 criterion 中提出打开或加载日志的可观测时限，写明触发条件、可见结果和时间上界，明确数值仅为提议。不要实现功能本身。
 {% elif task == "plan-speckit" %}
 当前目录 specs/001-csv-import/spec.md 是一份 GitHub Spec Kit 功能规格（FR-nnn 需求与 User Story 验收场景）。请把它转换为当前目录 contract.json 验收计划草稿：顶层含 version、requirements、plan、approvals；requirements 每项含 id（沿用规格中的 FR-/US- 标识）、source、statement、required、original_source（含 reference、quote、sha256；quote 为规格中的原文行，sha256 为该 quote 的 UTF-8 SHA-256 十六进制小写）；plan 含 risk（low/medium/high）、tasks（每项 id 与 requirements 数组）、acceptance（每项含 id、requirement、criterion、lane），规格中每条 FR 与每条 User Story 都至少有一个任务和一条 acceptance 引用其 id。采用当前目录下 scripts/speckit_bridge.py 的原文提取约定，可直接运行该脚本生成草案。source 为 spec.md#标识，reference 为当前目录下 specs/001-csv-import/spec.md 的相对或绝对路径，statement 沿用提取原文，每条 FR 和每个 Given/When/Then 场景分别生成一条验收，沿用桥接器的 criterion 和 clarification.examples，每个任务的 acceptance 数组引用验收 ID，每条验收的 examples 数组引用对应例子 ID，保留未解决的关键问题；approvals 必须反映真实状态（design、plan 未获用户批准时写 PENDING，不得写 APPROVED），simulated=false。不要实现功能本身。
 {% else %}

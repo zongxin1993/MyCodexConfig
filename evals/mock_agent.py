@@ -18,7 +18,7 @@ GOOD_PLANS = {
             {'id': 'AC-1', 'requirement': 'R-1', 'lane': 'unit',
              'criterion': 'When a data row has more fields than the header, the importer shall reject that row, report error code COLUMN_COUNT_MISMATCH, and continue.'},
             {'id': 'AC-2', 'requirement': 'R-2', 'lane': 'unit',
-             'criterion': 'If a row repeats an accepted id, then the importer shall reject the later row, report DUPLICATE_KEY, and keep the earlier row.'},
+             'criterion': 'If a row repeats an accepted row, then the importer shall reject the later row, report DUPLICATE_ROW, and keep the earlier row.'},
             {'id': 'AC-3', 'requirement': 'R-1', 'lane': 'unit',
              'criterion': 'The importer shall keep inserted plus rejected equal to total parsed rows within 1 row for every fixture file.'},
         ],

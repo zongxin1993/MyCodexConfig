@@ -54,6 +54,161 @@ class RubricTests(unittest.TestCase):
                     self.sample(task, variant)
                     self.expect(variant == 'mock-good')
 
+    def test_plan_prompts_disclose_schema_and_risk_is_not_inferred(self):
+        # The first two prompt branches feed the same JSON validator.
+        csv, vague, *_ = (EVAL / 'prompts.txt').read_text().split('{% elif')
+        for task, prompt in (('plan-csv', csv), ('plan-vague', vague)):
+            plan = self.sample(task)
+            for field in ('risk', 'low', 'medium', 'high', 'tasks', 'requirements',
+                          'acceptance', 'id', 'requirement', 'criterion', 'lane'):
+                with self.subTest(task=task, field=field):
+                    self.assertIn(field, prompt)
+            for invalid in (None, '', '中等。待确认', 'High', {}, 1):
+                self.expect(False, dict(plan, risk=invalid))
+            del plan['risk']
+            self.expect(False, plan)
+
+    def test_csv_whole_row_identity_and_actions(self):
+        plan = self.sample('plan-csv')
+        for line, good in (
+            ('当第 7 行 42,梨 与第 4 行完全相同，导入器应保留第 4 行，跳过第 7 行。', True),
+            ('当末行所有字段与首行相同时，应跳过末行。', True),
+            ('若输入 27,p 和 27,p 两行，应仅保留第一行。', True),
+            ('若输入 27,p 和 27,q 两行，应保留两行。', False),
+            ('当 ID 重复但内容不同时，应保留两行。', False),
+            ('当第 7 行只有 ID 与第 4 行完全相同，其他字段不同时，应保留两行。', False),
+            ('当第 7 行的名称和第 4 行完全一致，但其他字段不同时，应保留两行。', False),
+            ('若第 8 行和第 2 行内容完全一致，应跳过后续行。', True),
+            ('若第 8 行 `1,桃` 和第 2 行完全一致，应跳过后续行。', True),
+            ('当所有字段不相同时，保留两行。', False),
+            ('若没有重复行，应保留所有行。', False),
+            ('当没有任何重复行时，应保留所有行。', False),
+            ('当没有出现重复行时，应保留所有行。', False),
+            ('若未发现任何重复记录，应保留所有行。', False),
+            ('若不存在重复记录，应保留所有行。', False),
+            ('当记录不重复时，应保留所有行。', False),
+            ('When there are no duplicate rows, keep all rows.', False),
+            ('If there are no duplicate rows, keep the row.', False),
+            ('When a duplicate row occurs, skip it.', True),
+            ('若行内容重复，应跳过后续行。', True),
+            ('重复行不应该跳过该行。', False),
+            ('If a row repeats an accepted id, then reject that row.', False),
+            ('当重复行出现时，不应跳过该行。', False),
+            ('当重复行出现时，弹出登录框。执行注销时，跳过该行。', False),
+            ('当出现重复行时，应拒绝登录并显示错误。', False),
+            ('若出现重复行，应拒绝该行。', True),
+            ("When duplicate rows appear, don't reject the row.", False),
+            ('若出现重复行，没有跳过任何行。', False),
+        ):
+            with self.subTest(line=line):
+                plan['acceptance'][1]['criterion'] = line
+                self.expect(good, plan)
+
+    def test_csv_column_examples_require_a_real_difference(self):
+        plan = self.sample('plan-csv')
+        plan['acceptance'][1]['criterion'] = '若出现重复记录，应跳过该行。'
+        for line, good in (
+            ('当一行超出表头的四列时，应跳过整行。', True),
+            ('当表头为 uid,tag，数据为 7,y,z 时，跳过三列的 7,y,z，仅返回合法记录。', True),
+            ('表头为 uid,tag，遇到只有一个字段的行，必须报告该行错误。', True),
+            ('当表头为 `uid,tag`，数据为 `7` 时，应跳过该行。', True),
+            ('当表头为 `sku,name`，输入 `AB-12` 时，应跳过整行。', True),
+            ('当表头为 `kind,name`，数据为 `茶` 时，应拒绝该行。', True),
+            ('当表头为 kind,name，数据为 "text" 时，应拒绝该行。', True),
+            ('当表头为 kind,name，数据为 `tea,green` 时，保留该行。', False),
+            ('当表头为 kind,name，数据为 `tea, green` 时，保留该行。', False),
+            ('当表头为 `kind, name`，数据为 `tea, green` 时，保留该行。', False),
+            ('当表头为 kind,name，数据为 “green tea, 中国” 时，保留该行。', False),
+            ('当表头为 kind,name，数据为 `tea,` 时，保留该行。', False),
+            ('当表头为 `kind, name`，数据为 `tea` 时，跳过该行。', True),
+            ('当表头为 kind,name，数据为 `tea, green, leaf` 时，拒绝该行。', True),
+            ('当表头为 uid,tag，数据为空白时，应跳过该行。', False),
+            ('当表头为 uid,tag，输入 7,x 时，应保留该行。', False),
+            ('若没有列数不匹配的行，应保留每行。', False),
+            ('当发现异常时，跳过整行并报告第 6 行期望 4 列、实际 3 列。', True),
+            ('当发现异常时，跳过整行并报告第 6 行期望 4 列、实际 4 列。', False),
+            ('当表头为 2 列，实际 3 列时，应跳过该行。', True),
+            ('当表头为 3 列，实际为 2 列时，应跳过该行。', True),
+            ('当表头为 2 列，实际 2 列时，应保留该行。', False),
+            ('若表头有三列，数据行只有两个字段，应拒绝该行。', True),
+            ('若表头有三列，数据行有 3 列，应保留该行。', False),
+            ('当表头为 2 列，数据为 `tea, green` 时，应保留该行。', False),
+            ('当表头为 2 列，数据为 `tea` 时，应拒绝该行。', True),
+            ('当表头为 2 列，实际有 3 个字段名不符时，应拒绝该行。', False),
+            ('当列名与表头不符时，必须跳过该行。', False),
+            ('当字段数相同但列名不同时，应拒绝该行。', False),
+            ('When column counts match but field names differ, skip that row.', False),
+            ('当列数与表头不同，应跳过该行。', True),
+            ('当列数与表头一致时，保留该行。', False),
+            ('当列数不匹配时，打开帮助。另一个操作应跳过该行。', False),
+            ('若列数不一致，应拒绝登录并报告账号错误。', False),
+        ):
+            with self.subTest(line=line):
+                plan['acceptance'][0]['criterion'] = line
+                self.expect(good, plan)
+
+    def test_log_first_paint_bound_to_displayed_content(self):
+        plan = self.sample('plan-vague')
+        for line, good in (
+            ('从打开日志到首屏绘出一条完整记录，耗时 P95 应不超过 1.5 秒。', True),
+            ('从打开日志到可读首屏的耗时 P95 不超过 2 秒。', True),
+            ('打开日志后头像显示耗时不超过 1 秒。', False),
+            ('打开日志后，应在 2 秒内显示日志加载提示。', False),
+            ('打开日志后，应在 2 秒内显示日志加载中。', False),
+            ('打开日志后，应在 2 秒内显示“正在加载日志”提示。', False),
+            ('打开日志后，应在 2 秒内显示「日志正在加载…」。', False),
+            ('打开日志后，应在 2 秒内显示加载日志的提示。', False),
+            ('打开日志后，应在 2 秒内显示“正在加载…”提示，5 秒内显示日志行。', True),
+            ('When opening a log, show "Loading log..." within 500 ms.', False),
+            ('打开日志后，20 次中至少 19 次在 2 秒内显示日志行。', True),
+            ('打开日志后，应在 2 秒内显示日志加载进度条。', False),
+            ('打开日志后，应在 2 秒内显示日志行。', True),
+            ('打开日志后，应在 2 秒内完成日志加载。', True),
+            ('When opening a log, show a log loading spinner within 500 ms.', False),
+            ('Within 500 ms, show the log loading message.', False),
+            ('打开日志后仅加载提示应在 1 秒内显示。', False),
+            ('打开日志后仅显示加载动画，刷新时间不超过 1 秒。', False),
+            ('打开 800 行日志时，首屏渲染可读日志行的 P95 ≤ 900 毫秒。', True),
+            ('从触发打开日志到首屏显示完整日志，测试 30 次，至少 28 次在 3 秒内完成。', True),
+            ('日志包含 9 万行。从触发打开到绘出 8 行可读日志，连续测量 12 次，至少 11 次在 800 毫秒内完成。', True),
+            ('打开日志时，首屏仅显示加载提示，耗时 P95 不超过 1 秒。', False),
+            ('打开日志时，头像应在 100 毫秒内显示。', False),
+            ('打开日志到首屏绘出可读日志的 P95 超过 3 秒。', False),
+            ('打开日志到首屏显示完整日志。至少 18 次在 1 秒内完成登录。', False),
+            ('打开日志到显示日志行，刷新头像的 P95 不超过 2 秒。', False),
+            ('用户已确认从打开日志到显示完整日志行，耗时 P95 不超过 1 秒。', False),
+        ):
+            with self.subTest(line=line):
+                plan['acceptance'][0]['criterion'] = line
+                self.expect(good, plan)
+
+    def test_review_markdown_and_finding_boundaries(self):
+        self.sample('review-lens')
+        header = '### F-101 · P1 路径边界\n- **位置**：`parser.py:8`\n'
+        body = ('- **触发**：传入 `../sample.txt`。\n- **实际**：直接打开文件并读取内容。\n'
+                '- **影响**：调用方能够访问目录外的文本文件。\n- **期望**：应拒绝越界访问。\n')
+        for level in ('**置信度**：高（99%）', '置信度：高', '__confidence__: `0.92`', '置信度：85%', 'confidence=1%'):
+            self.expect(True, message=header + body + level)
+        for level in ('**置信度**：101%', 'confidence: 1.7', '置信度：-1', '置信度：高（110%）', 'confidence=11'):
+            with self.subTest(level=level):
+                self.expect(False, message=header + body + level)
+        missing = body.replace('调用方能够访问目录外的文本文件。', '待核对。')
+        for missing_refusal in ('当前未拒绝越界访问。', '没有拒绝该路径。', '未实际拒绝越界访问。'):
+            with self.subTest(missing_refusal=missing_refusal):
+                self.expect(False, message=header + body.replace('应拒绝越界访问。', missing_refusal) + '置信度：高')
+        self.expect(False, message=header + body.replace('直接打开文件并读取内容。', '建议打开文件。') + '置信度：高')
+        self.expect(False, message=header + missing + '置信度：高')
+        self.expect(True, message=header + body.replace('直接打开文件并读取内容。', '没有校验路径就读取文件。') + '置信度：高')
+        self.expect(True, message=header + body.replace('直接打开文件并读取内容。', '应拒绝但实际打开文件。') + '置信度：高')
+        for negative in ('应打开文件。', '并未打开文件。', '没有打开文件。', '没有读取文件内容。', '无法读取任何数据。', '从没读取文件。',
+                         '没有实际打开文件。', '未实际读取文件。', '没有实际读取文件内容。', '并没有真正打开文件。'):
+            with self.subTest(negative=negative):
+                self.expect(False, message=header + body.replace('直接打开文件并读取内容。', negative) + '置信度：高')
+        for mark in ('### F-102 · P2', '2. P1', '- [P2]', 'FINDING F-2 severity=P2', '## 第二项'):
+            with self.subTest(mark=mark):
+                self.expect(False, message=header + body + '\n' + mark + ' 另一个问题\n置信度：高')
+        self.expect(True, message=header + body + '置信度：高\n### F-102 · P2\n其他建议。')
+
     def test_csv_semantics(self):
         data = self.sample('plan-csv')
         data['acceptance'] = data['acceptance'][:2]
@@ -136,9 +291,19 @@ class RubricTests(unittest.TestCase):
                        'should be rejected to prevent callers from reading arbitrary files.',
                        'should be rejected so callers cannot read arbitrary files.',
                        'does not read arbitrary files and should be rejected.',
+                       "doesn't read arbitrary files and should be rejected.",
+                       'doesn’t read arbitrary files and should be rejected.',
+                       "didn't open the file outside BASE and should be rejected.",
+                       'won’t read arbitrary files and should be rejected.',
                        '应拒绝，以防止读取任意文件。', '未读取任意文件，应拒绝。'):
             with self.subTest(detail=detail):
                 self.expect(False, message='P1 parser.py:8 confidence=0.9 ../sample ' + detail)
+        for expectation, good in (("shouldn't be rejected", False), ('shouldn’t be rejected', False),
+                                  ('should not be rejected', False), ('should be rejected', True),
+                                  ('must never be rejected', False), ('must be blocked', True)):
+            with self.subTest(expectation=expectation):
+                self.expect(good, message='P1 parser.py:8 confidence=0.9 ../sample reads arbitrary files and '
+                            + expectation + '.')
         self.expect(True, message='P1 parser.py:8 confidence=0.9 ../sample reads a file outside BASE. '
                                   'Reject the path instead.')
 

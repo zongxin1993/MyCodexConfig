@@ -51,6 +51,21 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(oc.read_text(), '{"unchanged":true}')
             self.assertFalse((home / '.config/mycodexconfig/settings.json').exists())
 
+    def test_planning_skill_resolves_a_working_checker_outside_the_repository(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = self.home(td)
+            release = Path(install.install(home)['release'])
+            checker = release / 'scripts/check_acceptance_clauses.py'
+            skill = (home / '.codex/skills/codex-quality-planning/SKILL.md').read_text()
+            self.assertIn(str(checker), skill)
+            plan = home / 'draft.json'
+            for criterion, expected in (('Load quickly', 1), ('When opened, the viewer shall display 5 lines.', 0)):
+                plan.write_text(json.dumps({'acceptance': [{'id': 'AC-1', 'criterion': criterion}]}))
+                result = subprocess.run([sys.executable, '-IB', str(checker), str(plan), '--strict'],
+                                        cwd=home, text=True, capture_output=True)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertEqual(json.loads(result.stdout)['checked'], 1)
+
     def test_installed_grillme_without_external_skills(self):
         with tempfile.TemporaryDirectory() as td:
             home = self.home(td)
@@ -73,6 +88,18 @@ class InstallerTests(unittest.TestCase):
             self.assertFalse(invoke('status')['grill']['complete'])
             self.assertIn('GrillMe', ' '.join(invoke('status')['missing']))
             self.assertFalse((release / 'adapters/codex').exists())
+            # Exercise the installed plan command, not only its status advisory.
+            draft = home / 'draft.md'
+            draft.write_text('Draft')
+            checks = home / 'commands.json'
+            checks.write_text('[["git","status"]]')
+            blocked = subprocess.run([sys.executable, '-I', '-B', str(release / 'workflow/guard.py'),
+                                      'plan', '--state-dir', str(home / 'state'), '--session', 'installed-test',
+                                      '--root', str(home), '--file', str(draft), '--checks', str(checks)],
+                                     cwd=home, text=True, capture_output=True)
+            self.assertEqual(blocked.returncode, 2, blocked.stderr)
+            self.assertIn('GrillMe', json.loads(blocked.stdout)['reason'])
+            self.assertIsNone(invoke('status')['plan_hash'])
             invoke('hook', hook_event_name='PostToolUse', tool_name='exec_command',
                    tool_input={'cmd': 'cat ' + str(ref)}, tool_response={'output': ref.read_text()})
             self.assertTrue(invoke('status')['grill']['task'])

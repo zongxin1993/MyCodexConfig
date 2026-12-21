@@ -1,25 +1,31 @@
 ---
 name: codex-quality-planning
-description: "Use when planning a Codex development change: explicit requirements, acceptance criteria, architecture boundaries, independent plan review and repository-native quality rules."
+description: "Plan Codex changes with explicit requirements, observable acceptance, architecture boundaries, independent review and native quality rules."
 ---
 Managed-By: MyCodexConfig
 
 # Planning and acceptance
 
-Require completed bundled GrillMe analysis before planning each MCC development task. Follow codex-workflow/references/grillme.md, including the clear-case explanation. Resolve all outstanding decisions before recording a plan.
+Complete bundled GrillMe before every MCC development plan. Use the current analysis and direct decisions from codex-workflow/references/grillme.md. Explain clear cases. Resolve outstanding business decisions before recording the plan.
 
-Slice work by observable behavior. For each slice identify the source rule and example, current outcome, required change, forbidden outcome, invariant, affected modules, prerequisites and verification command. A shared prerequisite may rely on the checks of its consumers. Use [task and example links](references/requirements.md) for precise optional mappings in portable plans. Keep native plans in their existing format.
+## Project rules
 
-Use the quality MCP tools actually exposed by this host: quality_onboard(project=<actual absolute project directory>), then quality_info. Onboarding writes only the separate Codex registry/backup; it neither grants access nor approves work. Read the selected project's authorities before creating files. Never use OpenCode's settings or runtime CLI. If quality tools are absent, explicitly report that registration is unavailable; inspect repository rules with authorized native reads, keep planning in task context and do not invent a registry/gate response.
+Use `quality_onboard(project=<absolute project directory>)` then `quality_info` when exposed. Reuse a completed pair only for this task, tree and stage while inputs and registration remain unchanged. Read the selected authorities before writing. Registration only updates the Codex registry and backup. Without native tools, report missing registration evidence, inspect rules using authorized reads and plan in task context. Never use OpenCode settings or CLI.
 
-Repository-native mode: keep the repository's own plan/evidence locations and verification commands. Do not generate portable contracts, `.quality` artifacts, synthetic snapshot IDs or generic PASS. Use requirements IDs, acceptance examples and reviewer findings in the authorized task context. quality_prepare/quality_gate returning REPOSITORY_NATIVE_REQUIRED means use native gates, not retry with a fabricated contract.
+- Native projects keep their own plans, evidence and commands. Track requirement IDs, examples and findings there. Honor `REPOSITORY_NATIVE_REQUIRED` from quality_prepare or quality_gate. Never manufacture portable contracts, .quality artifacts, snapshots or PASS.
+- Portable projects read schema/contract, schema/policy, schema/review and example/contract via quality_resource. Keep the canonical JSON in docs/superpowers/specs/ or plans/. Follow registered commands. Use quality_prepare to validate contract and snapshot. Resolve critical proposals before validation.
 
-Portable mode: read quality_resource(schema/contract), schema/policy and schema/review plus example/contract. The registered policy owns commands; never weaken it. The canonical JSON contract lives at docs/superpowers/specs/ or plans/. Each requirement maps to a task and observable AC with input, expected outcome and the source of that expectation. Address negative, boundary, recovery and concurrency cases relevant to the task. State module ownership, dependency direction, error semantics, migration, non-goals and real verification lanes. quality_prepare validates the current contract and snapshot; record actual user approvals before executing.
+## Plan by behavior
 
-Before planning a new dependency, configuration option, or abstraction, check the repository for an existing implementation. Prefer reusing it when it satisfies the confirmed acceptance criteria and verification requirements. Otherwise, consider standard-library and platform capabilities and choose the simplest option that meets those requirements. If new capabilities are needed, identify the acceptance criteria that existing options leave unmet.
+For each requirement identify source, example, current and expected behavior, forbidden outcome, invariant, task, affected modules, prerequisites and checks. Cover relevant boundaries, errors, recovery, concurrency, migration, dependencies and non-goals. Verify shared prerequisites through consumers where sufficient. Record assumption sources and confirmation status. For ambiguity or portable mappings use [requirements](references/requirements.md).
 
-If the plan needs a new external dependency or third-party MCP after that reuse check, read `quality_resource(name="ecc/search-first.md")`. Record sources, versions, adoption and exit costs, and the reason for the choice in the existing plan. If the native resource tool is absent, read the same fixed guide at `@RUNTIME@/resources/ecc/search-first.md` if accessible and report the actual reading method. Routine fixes and plans satisfied through reuse need only the existing reuse check.
+Check existing implementations before adding dependencies, options or abstractions. Prefer reuse and standard tools. For a necessary new external dependency or third-party MCP, identify the missing capability and read `quality_resource(name="ecc/search-first.md")` or `@RUNTIME@/resources/ecc/search-first.md` if unavailable. Record actual method, sources, versions, selection and adoption and exit costs.
 
-Use writing-plans/brainstorming if available and proportionate. Before implementation, an independent plan reviewer checks requirement completeness, feasibility and meaningful tests. Preserve exact approval scope; user-authorized execution of a concrete adaptation is not a reason to invent another mandatory approval. Unknown business requirements still require clarification.
+## Before approval
 
-When meaning or expected outcomes are ambiguous, read [requirements clarification](references/requirements.md): use source-backed EARS-inspired conditions/trigger/response, positive and counterexamples, boundary cases and small decision tables where useful. Before requesting plan approval, classify every `plan.acceptance[].criterion` with [acceptance clauses](references/acceptance-clauses.md) (five EARS shapes; vague predicates need a measurable bound) and run `scripts/check_acceptance_clauses.py <contract> --strict` in a loop until clean; the advisory report never replaces validate_contract, approvals or real evidence. Keep these in the repository's native format; optional portable `clarification` fields do not mandate JSON for native projects. Record assumptions with provenance and distinguish proposed from confirmed facts. Critical proposed assumptions block portable validation even before approval checks; resolve them from evidence without repeating decisions already authorized. Structured text validation does not establish behavioral correctness or prove a claimed source/confirmation.
+Classify each criterion using [acceptance clauses](references/acceptance-clauses.md). State trigger, obligation and measurable outcome. Run the checker with Python and `<plan.json> --strict` until clean. Recheck after edits.
+
+- For installed MCC use `@RUNTIME@/scripts/check_acceptance_clauses.py`.
+- If that path contains a literal placeholder, use `scripts/check_acceptance_clauses.py` from the authorized MCC source when available. In a skills-only copy with neither script, report the check unavailable and inspect clauses manually. Never claim a missing check passed.
+
+Keep native plan formats. Advisory checks cannot establish user intent, validation, approval or implementation. Use brainstorming or writing-plans when useful. Record real approvals within their exact scope and require independent review of coverage, feasibility and tests before implementation.
