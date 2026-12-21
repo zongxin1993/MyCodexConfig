@@ -298,7 +298,7 @@ class GuardTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.grill(dict(data, rounds=[dict(item, decision='30秒，重试暂未决定')]))
         item['answers'] = dict(Q1=result, Q2=dict(status='OPEN'))
-        self.assertFalse(self.grill(data)['complete'])
+        self.assertFalse(self.grill(data)['complete'], '[probe:open-question]')
         with self.assertRaisesRegex(ValueError, 'GrillMe'):
             self.action('plan')
         for invalid in ([q1], [dict(q2, question='Substitution?')], [dict(q2, id='Q3')]):
@@ -533,7 +533,7 @@ class GuardTests(unittest.TestCase):
         (self.wt / '.quality/plan.md').write_text('Changed plan')
         self.action('plan')
         self.event('UserPromptSubmit', prompt='approved plan')
-        self.assertNotIn('approved', self.state())
+        self.assertNotIn('approved', self.state(), '[probe:plan-approval-invalidation]')
         self.event('UserPromptSubmit', prompt='[MyCodexConfig recovery] approved plan ' + self.state()['plan']['hash'])
         self.assertNotIn('approved', self.state())
         h = self.state()['plan']['hash']

@@ -43,6 +43,14 @@ def main():
     a = sub.add_parser('ast'); a.add_argument('--root', required=True); a.add_argument('--language', required=True)
     a.add_argument('--pattern', required=True); a.add_argument('--bin', default=str(Path(__file__).resolve().parent / 'bin/ast-grep') if (Path(__file__).resolve().parent / 'bin/ast-grep').is_file() else 'ast-grep'); a.add_argument('files', nargs='+')
     a = sub.add_parser('worktree'); a.add_argument('--root', required=True)
+    a = sub.add_parser('context', help='Select bounded snippets from explicit source spans')
+    a.add_argument('--root', required=True)
+    a.add_argument('--focus', required=True, type=json.loads)
+    a.add_argument('--symbol', help='Explicit identifier within the focus span')
+    a.add_argument('--candidates', default=[], type=json.loads)
+    a.add_argument('--budget', type=int, default=8192)
+    a.add_argument('--feature', action='append', default=[])
+    a.add_argument('--toolchain', help='Opt into isolated Rust navigation at the Cargo workspace root')
     a = sub.add_parser('rust-navigation')
     a.add_argument('--root', required=True)
     a.add_argument('--workspace', required=True)
@@ -55,6 +63,12 @@ def main():
     args = p.parse_args()
     try:
         root = Path(args.root).resolve(strict=True)
+        if args.action == 'context':
+            from workflow.task_context import context
+            sys.stdout.buffer.write(context(root, args.focus, args.candidates, source, budget=args.budget,
+                                            features=args.feature, toolchain=args.toolchain,
+                                            symbol=args.symbol))
+            return 0
         if args.action == 'ast':
             if not 1 <= len(args.files) <= 64: raise ValueError('Select 1..64 explicit files')
             files = [source(root, name) for name in args.files]

@@ -12,6 +12,30 @@
 
 用 `python3 -m workflow.traceability --baseline old.json --current new.json --policy examples/project-quality.python.json` 查看任务、验收、示例及引用变化。核对变更前后的实际覆盖，区分等价替换和降低要求。整组通过不会自动标记单条验收通过。
 
+## 按需缩小上下文和验证高风险规则
+
+计划审查通过后，如果多处同名实现让定位变得困难，可以先从搜索结果选出少量候选行段，再运行只读的 `context`。从 MCC 仓库根目录试用下面的命令。
+
+```sh
+python3 tools.py context --root examples/rust-navigation-evidence \
+  --focus '{"path":"nav-core/src/lib.rs","line":15,"end":17}' \
+  --candidates '[
+    {"path":"nav-core/src/lib.rs","line":1,"end":3,"origin":"ast"},
+    {"path":"nav-adapter/src/lib.rs","line":5,"end":9},
+    {"path":"nav-adapter/src/lib.rs","line":15,"end":19},
+    {"path":"nav-adapter/src/lib.rs","line":21,"end":22},
+    {"path":"nav-adapter/src/lib.rs","line":24,"end":25},
+    {"path":"nav-adapter/src/lib.rs","line":27,"end":29},
+    {"path":"nav-app/src/lib.rs","line":4,"end":6},
+    {"path":"nav-app/tests/contract.rs","line":1,"end":5},
+    {"path":"nav-app/tests/contract.rs","line":7,"end":10}
+  ]'
+```
+
+默认选中 `Basic`、调用方 `output` 和 `dispatch_contract`，排除无关的同名函数和 `profile_specific`。追加 `--feature nav-adapter/alternate` 后，`Basic` 仍实现接口，`Selected` 改指 `Alternate`。只在需要语义证据时添加 `--toolchain` 和实际 Rust 工具链目录。缺少工具时核对降级原因并回到源码验证。详见[输入、预算和证据边界](skills/codex-execution/references/verification.md#task-context)。
+
+涉及状态转换或跨需求归属时，先写出预期和反例，再按风险选择属性测试或定向变异。MCC 自身的生成测试会检查漏答、过期答复、依赖图和示例归属。四项故障探针检查旧计划批准失效、完成证据、未决问题和跨需求引用。它们沿用现有 CI 作业，其他项目按自己的工具和规则验证。
+
 ## 离线评测与技能对照
 
 运行 `bash evals/run_ci.sh mock` 需要 Promptfoo 和 Python。离线组要求四题的正负样本逐一配对，不能用执行崩溃充当负样本。题目和固定评分规则在 [evals](evals/) 中，检查 CSV 和日志行为、指定源码的审查证据及 Spec Kit 原文。固定样题只覆盖约定的表达，无法保证任意自然语言语义正确。

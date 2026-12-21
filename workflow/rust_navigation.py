@@ -166,7 +166,8 @@ def cache_paths(cache, scratch):
     return selected
 
 
-def navigate(root, workspace_name, directory, features, target, items, timeout, source, cache=None):
+def navigate(root, workspace_name, directory, features, target, items, timeout, source, cache=None,
+             *, include_queries=False):
     started = time.monotonic()
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     root = Path(root).resolve(strict=True)
@@ -254,6 +255,8 @@ def navigate(root, workspace_name, directory, features, target, items, timeout, 
                         result = analyzer.request(METHODS[row["method"]], params)
                     analyzer.wait_until_ready()
                     answers.append(normalize_locations(result, root, workspace, encoding, source))
+                    if include_queries:
+                        answers[-1]["query"] = dict(row)
                     if first_result is None and answers[-1]["locations"]:
                         first_result = time.monotonic() - started
                 events = list(analyzer.events)
