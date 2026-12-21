@@ -142,6 +142,36 @@ class RubricTests(unittest.TestCase):
         self.expect(True, message='P1 parser.py:8 confidence=0.9 ../sample reads a file outside BASE. '
                                   'Reject the path instead.')
 
+    def test_all_five_csv_scenarios_are_independently_graded(self):
+        original = self.sample('plan-speckit')
+        self.assertEqual(len(original['plan']['acceptance']), 13)
+        self.expect(True, original)
+        for change in ('omit', 'copy', 'cross', 'result', 'unlink', 'example', 'fr-meaning', 'unknown'):
+            data = copy.deepcopy(original)
+            plan = data['plan']
+            last = plan['acceptance'][-1]
+            if change == 'omit':
+                plan['acceptance'].pop()
+                plan['tasks'][-1]['acceptance'].pop()
+                data['requirements'][1]['clarification']['examples'].pop()
+            elif change == 'copy':
+                last['criterion'] = plan['acceptance'][-2]['criterion']
+            elif change == 'cross':
+                last['examples'] = ['US-1-E2']
+            elif change == 'result':
+                last['criterion'] += ' then import everything'
+            elif change == 'unlink':
+                plan['tasks'][-1]['acceptance'].pop()
+            elif change == 'example':
+                data['requirements'][1]['clarification']['examples'][-1]['then'] = 'accept'
+            elif change == 'fr-meaning':
+                fr = next(r for r in data['requirements'] if r['id'] == 'FR-005')
+                fr['clarification']['examples'][0]['then'] = 'Allow mismatched rows'
+            else:
+                plan['unknowns'] = []
+            with self.subTest(change=change):
+                self.expect(False, data)
+
     def test_contract_must_ground_each_item(self):
         original = self.sample('plan-speckit')
         self.expect(True, original)
@@ -232,6 +262,17 @@ class ResultTests(unittest.TestCase):
         mock[-1].update(failureReason=1, gradingResult={'pass':False,'reason':'Python assertion crashed'})
         self.assertNotEqual(self.evaluate(mock, mock=True).returncode, 0)
 
+    def test_real_receipts_cannot_mix_or_reuse_sessions(self):
+        rows = self.matrix()
+        for n, row in enumerate(rows):
+            row['metadata'].update(session=str(n), model='fixture', version='1', profile='mcc_eval',
+                                   skills={'file': 'digest'} if n >= 4 else {})
+        self.assertEqual(self.evaluate(rows).returncode, 0)
+        for change in ({'session': '0'}, {'version': '2'}, {'model': 'other'}, {'skills': {}}):
+            damaged = copy.deepcopy(rows)
+            damaged[-1]['metadata'].update(change)
+            self.assertNotEqual(self.evaluate(damaged).returncode, 0)
+
     def test_repeats_and_delta(self):
         rows = self.matrix()
         for row in rows[:4]:
@@ -255,6 +296,11 @@ class ResultTests(unittest.TestCase):
                         'cp "$REPORT" "$2"\nexit "$RUNNER_STATUS"\n')
         fake.chmod(0o700)
         def attempt(rows, lane, status, delta='0'):
+            if lane == 'ab':
+                for n, row in enumerate(rows):
+                    meta = row['metadata']
+                    meta.update(session=str(n), model='fixture', version='1', profile='mcc_eval',
+                                skills={'file': 'digest'} if meta['variant'] == 'mcc' else {})
             self.path.write_text(json.dumps(dict(results=dict(results=rows))))
             env = dict(os.environ, PATH=str(self.work)+os.pathsep+os.environ['PATH'],
                        PROMPTFOO_PYTHON=sys.executable, REPORT=str(self.path), RUNNER_STATUS=str(status),
@@ -268,6 +314,11 @@ class ResultTests(unittest.TestCase):
         ab = self.matrix()
         self.assertEqual(attempt(ab,'ab',0),0)
         self.assertNotEqual(attempt(ab,'ab',17),0)
+        (self.work / 'summary').write_text('')
+        rejected = self.matrix(True)[-1]
+        rejected['metadata']['variant'] = 'mcc'
+        self.assertEqual(attempt(ab[:-1] + [rejected], 'ab', 100), 100)
+        self.assertIn('mcc=0.750', (self.work / 'summary').read_text())
         self.assertNotEqual(attempt(ab,'ab',100),0)
         self.assertNotEqual(attempt(ab,'ab',0,'0.01'),0)
         self.assertNotEqual(attempt(ab,'ab',0,'0; echo invalid'),0)
@@ -310,9 +361,21 @@ class ResultTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('node'), 'node unavailable')
     def test_real_provider_uses_workspace_sandbox_and_local_bridge(self):
         import os
+        from scripts.evaluate_intent import DISABLED_FEATURES
         fake = self.work / 'fake-codex'
-        fake.write_text('#!/bin/sh\ncat "$CODEX_HOME/config.toml"\nprintf "%s\\n" "$@"\n'
-                        'test -z "$MCC_REPO" || echo "repository exposed"\n')
+        fake.write_text("""#!/usr/bin/env python3
+import os, sys, json, pathlib
+if sys.argv[1] == 'features': print('''""" + '\\n'.join(f'{k} stable false' for k in DISABLED_FEATURES) + """'''); sys.exit(0)
+if sys.argv[1] == 'mcp': print('[]'); sys.exit(0)
+if sys.argv[1] == 'sandbox': sys.exit(0)
+if sys.argv[1] == '--version': print('codex-cli fixture'); sys.exit(0)
+assert 'MCC_REPO' not in os.environ
+assert os.environ['HOME'] != os.environ['CODEX_HOME']
+cfg = pathlib.Path(os.environ['CODEX_HOME'], 'config.toml').read_text()
+print(json.dumps(dict(type='thread.started', thread_id='fake')))
+print(json.dumps(dict(type='item.completed', item=dict(type='agent_message', text=cfg+' '+str(sys.argv)))))
+print(json.dumps(dict(type='turn.completed')))
+""")
         fake.chmod(0o700)
         js = """
           import Provider from './evals/provider_codex.mjs';
@@ -322,13 +385,22 @@ class ResultTests(unittest.TestCase):
         """
         result = subprocess.run(['node', '--input-type=module', '-e', js], cwd=ROOT,
                                 env=dict(os.environ, EVAL_CODEX_BIN=str(fake), TMPDIR=str(self.work),
-                                         MCC_REPO=str(ROOT)), capture_output=True, text=True, timeout=10)
+                                         PROMPTFOO_PYTHON=sys.executable,
+                                         MCC_REPO=str(ROOT), EVAL_BRIDGE_KEY='fake-fixture-only'),
+                                capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         output = json.loads(result.stdout)
         invocation = output['final_message']
-        self.assertIn('--sandbox\nworkspace-write\n', invocation)
-        self.assertIn('exclude_slash_tmp = true', invocation)
-        self.assertIn('exclude_tmpdir_env_var = true', invocation)
+        self.assertIn('--strict-config', invocation)
+        self.assertIn('default_permissions = "mcc_eval"', invocation)
+        self.assertIn('":minimal" = "read"', invocation)
+        self.assertIn('inherit = "none"', invocation)
+        self.assertIn('web_search = "disabled"', invocation)
+        for name in DISABLED_FEATURES:
+            self.assertIn(name + ' = false', invocation)
+        self.assertNotIn('fake-fixture-only', result.stdout)
+        self.assertIn(str(Path(output['workspace']).resolve()) + '" = "write"', invocation)
+        self.assertNotIn(str(ROOT), invocation)
         self.assertNotIn('repository exposed', invocation)
         local = Path(output['workspace']) / 'scripts/speckit_bridge.py'
         bridge = ROOT / 'scripts/speckit_bridge.py'

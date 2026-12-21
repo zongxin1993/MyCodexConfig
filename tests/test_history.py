@@ -4,6 +4,7 @@ from contextlib import redirect_stdout
 import io
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -125,9 +126,14 @@ class ComparisonTests(unittest.TestCase):
             for trial in range(2):
                 for group, paths in [('native', ['old']), ('p0', ['old', 'fix']),
                                      ('p1', ['fix'] if trial else [])]:
+                    copies = []
+                    for index, label in enumerate(paths):
+                        path = f'{task}-{trial}-{group}-{index}'
+                        shutil.copytree(self.root / (task + label), self.root / path)
+                        copies.append(path)
                     self.rows.append(dict(task=task, group=group, trial=trial, settings=self.settings.copy(),
                                           identity=history.identity(task, self.source), seconds=1.5,
-                                          interventions=0, cost_usd=None, attempts=[task+p for p in paths],
+                                          interventions=0, cost_usd=None, attempts=copies,
                                           delivered=bool(paths)))
         self.manifest = dict(repeat=2, settings=self.settings, trials=self.rows)
 
@@ -152,6 +158,31 @@ class ComparisonTests(unittest.TestCase):
         self.assertIsNone(result['summary']['native']['cost_usd'])
         self.assertEqual(result['paired']['p1-p0']['final']['worse'], 3)
         self.assertEqual(result['paired']['p1-p0']['first']['better'], 3)
+
+    def test_two_versioned_arms(self):
+        groups = {'native': 'plain', 'master': 'a' * 40}
+        self.rows[:] = [row for row in self.rows if row['group'] != 'p0']
+        for row in self.rows:
+            if row['group'] == 'p1':
+                row['group'] = 'master'
+            row['revision'] = groups[row['group']]
+        self.manifest['groups'] = groups
+        report = self.compare()
+        self.assertEqual(report['summary']['master']['first_count'], 3)
+        self.assertEqual(report['summary']['master']['total'], 6)
+        self.assertEqual(report['paired']['master-native']['first']['better'], 3)
+        self.rows.reverse()
+        self.assertEqual(report, self.compare())
+        for bad in ({'native': 'plain'}, dict(groups, native=groups['master']),
+                    dict(groups, master='master'), dict(groups, master='b' * 40)):
+            self.manifest['groups'] = bad
+            with self.assertRaises(ValueError):
+                self.compare()
+
+    def test_duplicate_candidate_directory_is_not_a_new_observation(self):
+        self.rows[1]['attempts'][0] = './' + self.rows[0]['attempts'][0]
+        with self.assertRaisesRegex(ValueError, 'reused'):
+            self.compare()
 
     def test_missing_all_last_repeats_and_mismatches(self):
         for bad in [self.rows[:1], self.rows[:-1], self.rows+self.rows[:1],

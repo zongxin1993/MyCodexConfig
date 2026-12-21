@@ -72,19 +72,14 @@ def read_file(root, name, source, remaining):
     return raw
 
 
-def spans(root, focus, candidates, source):
+def spans(root, focus, candidates, source, discover=()):
     if not isinstance(candidates, list) or len(candidates) > 256:
         raise ValueError('Candidate limit is 256')
     files, hashes, rows = {}, {}, {}
     remaining = 4 * 1024 * 1024
-    for item in [focus, *candidates]:
-        if not isinstance(item, dict) or set(item) - {'path', 'line', 'end', 'origin'}:
-            raise ValueError('Expected an explicit path and line range')
-        name, start = item.get('path'), item.get('line')
-        end, origin = item.get('end', start), item.get('origin', 'explicit')
-        if not isinstance(name, str) or not name or origin not in ORIGINS:
-            raise ValueError('Invalid path or origin')
-        name = Path(name).as_posix()
+
+    def load(name):
+        nonlocal remaining
         if name not in files:
             if len(files) >= 64:
                 raise ValueError('File limit is 64')
@@ -95,7 +90,17 @@ def spans(root, focus, candidates, source):
                 lines.pop()  # a final LF does not start a selectable source span
             files[name] = lines
             hashes[name] = hashlib.sha256(raw).hexdigest()
-        lines = files[name]
+        return files[name]
+
+    for item in [focus, *candidates]:
+        if not isinstance(item, dict) or set(item) - {'path', 'line', 'end', 'origin'}:
+            raise ValueError('Expected an explicit path and line range')
+        name, start = item.get('path'), item.get('line')
+        end, origin = item.get('end', start), item.get('origin', 'explicit')
+        if not isinstance(name, str) or not name or origin not in ORIGINS:
+            raise ValueError('Invalid path or origin')
+        name = Path(name).as_posix()
+        lines = load(name)
         if type(start) is not int or type(end) is not int or not 1 <= start <= end <= len(lines):
             raise ValueError('Invalid source line range')
         key = name, start, end
@@ -103,7 +108,32 @@ def spans(root, focus, candidates, source):
             rows[key] = Span(*key, '\n'.join(lines[start - 1:end]))
         rows[key].origins.add(origin)
     target, *others = rows.values()
+    for name in discover:
+        load(Path(name).as_posix())
     return target, sorted(others, key=lambda row: row.key), files, hashes
+
+
+def discover_lines(target, symbol, rows, files, names):
+    """Only index exact identifiers in explicitly named, already bounded inputs."""
+    identifiers = set(re.findall(r'\b\w+\b', target.text))
+    by_key = {s.key: s for s in rows}
+    for name in sorted({Path(path).as_posix() for path in names}):
+        for i, line in enumerate(files[name], 1):
+            if target.path == name and target.line <= i <= target.end:
+                continue
+            if line.lstrip().startswith(('//', '# ')):
+                continue
+            decl, impl = DECLARATION.search(line), IMPL.search(line)
+            if not ((decl and decl[2] in identifiers) or (impl and impl[1] in identifiers)
+                    or symbol in re.findall(r'\b\w+\b', line)):
+                continue
+            key = name, i, i
+            if key not in by_key:
+                if len(by_key) >= 256:
+                    raise ValueError('Candidate limit is 256')
+                by_key[key] = Span(name, i, i, line)
+            by_key[key].origins.add('search')
+    return [by_key[k] for k in sorted(by_key)]
 
 
 def enabled(row, files, features):
@@ -269,11 +299,14 @@ def serialize(picks, features, nav, budget):
     return encode()
 
 
-def context(root, focus, candidates, source, *, budget=8192, features=(), toolchain=None, symbol=None):
+def context(root, focus, candidates, source, *, budget=8192, features=(), toolchain=None, symbol=None,
+            discover=()):
     if not 1 <= budget <= 24000:
         raise ValueError('Budget must be 1..24000 bytes')
     features = sorted({selector(f) for f in features})
-    target, rows, files, hashes = spans(root, focus, candidates, source)
+    if discover and toolchain:
+        raise ValueError('File discovery is text-only. Run workspace navigation separately.')
+    target, rows, files, hashes = spans(root, focus, candidates, source, discover)
     if len(target.text) > budget:
         raise ValueError('Budget cannot fit target')
     match = DECLARATION.search(target.text)
@@ -284,6 +317,8 @@ def context(root, focus, candidates, source, *, budget=8192, features=(), toolch
         symbol = match[2] if match else token[0]
     elif symbol not in re.findall(r'\w+', target.text):
         raise ValueError('Symbol must be an identifier in the focus span')
+    if discover:
+        rows = discover_lines(target, symbol, rows, files, discover)
     active = [row for row in rows if enabled(row, files, features)]
     queries = []
     if toolchain and match and match[2] == symbol and target.path.endswith('.rs'):

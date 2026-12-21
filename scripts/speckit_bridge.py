@@ -92,7 +92,9 @@ def parse_spec(path):
         clar = {'examples': []}
         scenarios = re.split(r'(?m)^\s*\d+\.\s', block)
         for chunk in scenarios:
-            flat = re.sub(r'\s+', ' ', chunk).strip()
+            # A final example can be followed by another section or a divider.
+            body = re.split(r'(?m)^\s*(?:#{1,6}\s|---\s*$|\*\*FR-\d+)', chunk, maxsplit=1)[0]
+            flat = re.sub(r'\s+', ' ', body).strip()
             gwt = GWT.match(flat)
             if not gwt:
                 continue
@@ -146,21 +148,20 @@ def build_contract(spec_path, lane='spec-kit'):
     requirements = [item for item in all_items if not item['id'].startswith('US-')]
     if not requirements:
         raise ValueError('No FR-nnn requirements found in ' + str(spec_path))
-    tasks = [{'id': 'T-' + req['id'], 'requirements': [req['id']]} for req in requirements]
-    tasks += [{'id': 'T-' + key, 'requirements': [key]} for key in order]
-    acceptance = []
-    for req in requirements:
-        acceptance.append({'id': 'AC-' + req['id'], 'requirement': req['id'],
-                           'criterion': req['statement'], 'lane': lane})
-    for key in order:
-        story = stories[key]
-        scenario = story['clarification']
-        if 'trigger' in scenario:
-            criterion = 'When ' + scenario['trigger'] + ', the system shall ' + scenario['response']
-        else:
-            criterion = 'The system shall satisfy: ' + story['statement']
-        acceptance.append({'id': 'AC-' + key, 'requirement': key,
-                           'criterion': criterion, 'lane': lane})
+    tasks, acceptance = [], []
+    for req in [*requirements, *(stories[key] for key in order)]:
+        key = req['id']
+        refs = []
+        for i, example in enumerate(req['clarification']['examples']):
+            ac_id = 'AC-' + (example['id'] if i else key)
+            refs.append(ac_id)
+            criterion = req['statement']
+            if key in stories:
+                criterion = (f"Given {example['given']}, when {example['when']}, "
+                             f"the system shall {example['then']}")
+            acceptance.append(dict(id=ac_id, requirement=key, criterion=criterion,
+                                   lane=lane, examples=[example['id']]))
+        tasks.append(dict(id='T-' + key, requirements=[key], acceptance=refs))
     contract = {
         'version': 1,
         'requirements': all_items,
@@ -180,7 +181,7 @@ def build_contract(spec_path, lane='spec-kit'):
     }
     warnings = ['Draft only: approvals are PENDING and critical unknowns are unresolved.',
                 'All acceptance items use the placeholder lane ' + lane + '.',
-                'Story acceptance criteria were composed from the first GWT scenario; review each.']
+                'Review each scenario and any fallback derived from a story without examples.']
     return contract, warnings
 
 

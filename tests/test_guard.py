@@ -56,6 +56,154 @@ class GuardTests(unittest.TestCase):
         return g.cli(argparse.Namespace(action=action, state_dir=str(self.states), session=self.session,
                    root=str(self.wt), file='.quality/plan.md', checks='.quality/checks.json', kind=None, **kw))
 
+    def test_control_requires_direct_input(self):
+        self.prepare()
+        (self.wt / '.quality/plan.md').write_text('Changed plan')
+        h = self.action('plan')['plan_hash']
+        for source in (dict(agent_id='sub'), dict(parent_tool_use_id='tool'), dict(is_recovery=True)):
+            for prompt in ('approve plan ' + h, '关闭 MCC', 'pause', '新任务：开发功能'):
+                with self.subTest(source=source, prompt=prompt):
+                    before = self.state()
+                    self.event('UserPromptSubmit', prompt=prompt, **source)
+                    self.assertEqual(self.state(), before)
+        self.event('UserPromptSubmit', prompt='关闭 MCC')
+        self.event('UserPromptSubmit', prompt='启用 MCC', is_recovery=True)
+        self.assertFalse(self.action('status')['mcc_enabled'])
+
+    READ_QUESTIONS = ('审计当前还有哪些需求和功能没有实现', '检查上次修改是否正确',
+        '分析这个问题应该如何修复', '当前开发进度怎么样', '请评估如何重构',
+        'Review the last fix', 'Explain how to fix it', ' 只读复盘修复记录',
+        '只读复盘：如何定位并修复这个问题', '分析如何定位并修复问题',
+        'Explain how to reproduce and fix the bug', 'How should I fix this?',
+        '审计当前状态，修改是否生效？', '请问当前的开发进度怎么样？', '检查是否需要修复',
+        'Could you tell me how to fix this?', '这个项目的开发进度怎么样？',
+        'Can you show me how to reproduce and fix the issue?', '能不能告诉我如何定位并修复？',
+        '审计当前实现，分析怎么复现并修复问题。', '解释如何定位、重现并修复问题。',
+        '请问当前开发进度怎么样？', '请问，检查上次修改是否正确。', '分析如何定位并修复问题。',
+        '请帮我分析如何定位并修复问题！', 'Can you explain how to fix this?',
+        'Could you please review the latest fix?', 'How can I reproduce and fix this issue?',
+        '请问如何实现这个功能？', '请问当前开发进度怎么样', 'What is the status of the fix?',
+        '请问开发工作进度怎么样？', '开发任务的进度怎么样？',
+        'Does the last fix work?', 'Do we still need to fix this?', '上次修改对不对？',
+        'What did we implement and fix?', '该不该修改这里', '请问上次修复正常不正常',
+        'Could you explain what we implemented and fixed?', 'Does this implement and fix both?',
+        '我们需要修复或重构么？', '还有待修复的问题？', '上次修改 OK？',
+        '如何先定位再修复这个问题？', '分析如何先定位再修复这个问题',
+        'How should I reproduce and then fix this bug?', 'What did we implement and then fix?',
+        'Explain what we implemented and then fixed', '解释先分析后修复的原因',
+        'How can I reproduce, then fix this?', '如何分析，然后修复这个问题？',
+    )
+
+    def test_development_intent_progress_and_commands(self):
+        for prefix in ('', '请问', '麻烦帮我看一下'):
+            for subject in ('开发工作', '开发任务的', '修复问题的', '实现功能的', '重构的',
+                            '开发后台的', '修复并发问题的'):
+                for topic in ('进度', '进展'):
+                    for ending in ('怎么样？', '如何', '呢？', '到哪了', '顺利吗？', '还有多少？', '是什么情况', ''):
+                        text = prefix + subject + topic + ending
+                        with self.subTest(text=text):
+                            self.assertEqual(g.prompt_intent(text), 'read')
+                            self.assertEqual(g.prompt_intent(text + '，然后修复问题'), 'develop')
+        for text in ('What is the progress of the fix?', 'Could you check the implementation status?',
+                     '开发任务完成了吗？', '修改这个问题是否有效？', '修复这个问题怎么验证？',
+                     '实现功能之后是否正确？', '修复问题后怎么验证？'):
+            with self.subTest(text=text):
+                self.assertEqual(g.prompt_intent(text), 'read')
+                self.assertEqual(g.prompt_intent(text + ' Then fix the problem.'), 'develop')
+        for text in ('Implement the status command', 'Fix progress bar', '开发进度条功能',
+                     '修复进度显示', '检查进展，然后修改进度条', 'Fix the issue and explain how to verify'):
+            with self.subTest(text=text):
+                self.assertEqual(g.prompt_intent(text), 'develop')
+
+    def test_development_intent_questions_and_separate_instructions(self):
+        questions = ['上次修改对不对', '上次修复好不好', '修复有没有生效', '实现准不准确',
+                     '能不能告诉我该不该修改这里', '上次修改到底行不行', '能否解释如何实现并修复']
+        questions.extend(f'{aux} we need to implement and fix this'
+                         for aux in ('Do', 'Did', 'Should', 'Must', 'Could', 'Can', 'Will', 'Would'))
+        questions.extend(f'{word} did we implement and fix'
+                         for word in ('Who', 'What', 'When', 'Where', 'Why', 'How', 'Which'))
+        for q in questions:
+            for mark in ('', '?', '？'):
+                with self.subTest(q=q, mark=mark):
+                    self.assertEqual(g.prompt_intent(q + mark), 'read')
+                    self.assertEqual(g.prompt_intent(q + mark + '，请修复问题'), 'develop')
+                    self.assertEqual(g.prompt_intent(q + mark + '. Then fix the issue.'), 'develop')
+        for q in ('Could you fix this?', 'Can you please implement this?', 'Can you review and fix this?',
+                  '请帮我修复问题', '审计并修复', '检查是否有问题并修复', '审计后请修改实现',
+                  'Check for defects and fix them', 'Find out what failed, then fix it.',
+                  '检查有没有问题并修复', 'Check whether issues exist and fix them',
+                  'Fix the crash when the list is empty', 'Implement what we agreed'):
+            with self.subTest(q=q):
+                self.assertEqual(g.prompt_intent(q), 'develop')
+
+    def test_development_intent_question_scope(self):
+        for prefix, connectors, tail in (
+            ('分析如何先定位', ('并', '并且', '然后', '接着', '再', '后', '之后', '随后'), '修复问题'),
+            ('How do I diagnose', (' and ', ' then ', ' and then '), 'fix it'),
+            ('Explain how to diagnose', (' and ', ' then ', ' and then '), 'fix it'),
+            ('What did we implement', (' and ', ' then ', ' and then '), 'fix'),
+        ):
+            for connector in connectors:
+                q = prefix + connector + tail
+                with self.subTest(q=q):
+                    self.assertEqual(g.prompt_intent(q), 'read')
+                    self.assertEqual(g.prompt_intent(q + '? Then fix the issue.'), 'develop')
+                    self.assertEqual(g.prompt_intent(q + '? Could you fix it?'), 'develop')
+                    self.assertEqual(g.prompt_intent(q + '，然后请修复问题'), 'develop')
+
+    def test_idle_read_questions_keep_writes_blocked(self):
+        self.session = 'audit-idle'
+        self.event('SessionStart', source='startup')
+        for text in self.READ_QUESTIONS:
+            with self.subTest(text=text):
+                self.event('UserPromptSubmit', prompt=text)
+                self.assertFalse(self.state()['active'])
+                self.assertEqual(self.event('Stop'), {})
+                self.assertIn('deny', str(self.patch()))
+
+    def test_only_a_direct_development_request_replaces_verified_work(self):
+        self.prepare()
+        self.action('check')
+        self.review('code')
+        self.event('Stop')
+        before = self.state()
+        self.assertEqual(before['phase'], 'verified')
+        for text in self.READ_QUESTIONS:
+            with self.subTest(text=text):
+                self.event('UserPromptSubmit', prompt='  ' + text + '  ')
+                self.assertEqual(self.event('Stop'), {})
+                self.assertEqual(self.state(), dict(before, turn_readonly=True))
+                self.assertIn('deny', str(self.patch()))
+        self.event('UserPromptSubmit', prompt='审计并修复')
+        self.assertNotIn('approved', self.state())
+
+    def test_active_audit_question_does_not_start_recovery(self):
+        self.prepare()
+        before = self.state()
+        for text in self.READ_QUESTIONS:
+            with self.subTest(text=text):
+                self.event('UserPromptSubmit', prompt=text)
+                self.assertEqual(self.event('Stop'), {})
+                self.assertEqual(self.state(), dict(before, turn_readonly=True))
+
+    def test_mixed_action_requires_development(self):
+        for i, text in enumerate(('审计并修复', '按照建议解决问题后推送', '检查，然后修复问题', '审计，然后尝试修复',
+                                  'Review and fix the implementation', '新任务：审计当前还有哪些需求没有实现',
+                                  '请帮我审计并修复', 'Can you fix the issue?', 'Could you review and fix it?',
+                                  '分析如何诊断并修复问题，然后修改代码。', '审计并修复，然后解释如何验证。',
+                                  'Review and fix the issue, then explain how to verify it.',
+                                  '检查实现，修复缺陷并解释如何验证', '先修复问题再解释如何验证',
+                                  '分析这个问题，然后请修复并提交。', '审计并修复。如何验证也说明一下。',
+                                  '检查是否存在错误并修复', '审计发现的问题修复一下', '分析如何修复，随后执行修复',
+                                  '检查上次修改是否正确，如果有问题就修复', '审计当前实现，有问题的话请修复',
+                                  '检查当前实现，必要时修复', 'Review the change, if needed fix the issue')):
+            with self.subTest(text=text):
+                self.session = f'mixed-{i}'
+                self.event('SessionStart', source='startup')
+                self.event('UserPromptSubmit', prompt=text)
+                self.assertEqual(self.state()['phase'], 'planning')
+                self.assertFalse(self.state()['turn_readonly'])
+
     def test_mcc_commands_and_isolation(self):
         def prompt(text, **kw):
             return self.event('UserPromptSubmit', prompt=text, **kw)['hookSpecificOutput']['additionalContext']
@@ -246,8 +394,9 @@ class GuardTests(unittest.TestCase):
             for text in (g.RECOVERY_MARKER + answer, '继续', 'MCC 状态', f'答 {previous} {key}=1'):
                 self.event('UserPromptSubmit', prompt=text)
                 self.assertNotIn('receipt', self.action('status')['grill'])
-            self.event('UserPromptSubmit', prompt=answer, agent_id='sub')
-            self.assertNotIn('receipt', self.action('status')['grill'])
+            for source in (dict(agent_id='sub'), dict(is_recovery=True), dict(parent_tool_use_id='tool')):
+                self.event('UserPromptSubmit', prompt=answer, **source)
+                self.assertNotIn('receipt', self.action('status')['grill'])
             previous = token
             with self.assertRaises(ValueError):
                 self.grill(dict(data, rounds=[], clear='Bypass'))

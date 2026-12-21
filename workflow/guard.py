@@ -30,7 +30,7 @@ DEFAULT_CHECK_TIMEOUT_SECONDS = 120
 # POSIX subprocess may use poll(), whose signed 32-bit timeout is in milliseconds.
 MAX_CHECK_TIMEOUT_SECONDS = 2_147_483
 REVIEW_PREFIX = 'MYCODEX_REVIEW '
-RECOVERY_MARKER = '[MyCodexConfig recovery]'
+RECOVERY_MARKER = grillme.RECOVERY_MARKER
 RECOVERY_HEADER = RECOVERY_MARKER + ' Missing: '
 RECOVERY_FOOTER = '. Complete available steps; do not invent evidence.'
 ADD_TARGET = r'(?:functions?|functionality|features?|tests?|testing)'
@@ -49,7 +49,38 @@ DEV = re.compile(
     r'|^(?:please\s+)?(?:modify|edit|change|update)\s+',
     re.I,
 )
-READONLY = re.compile(r'^(?:只读|先只|评估|调研|解释|翻译|translate|explain|read.only|review only)', re.I)
+# Normalize only for development intent. Approvals and controls match the original prompt.
+REQUEST_PREFIX = re.compile(
+    r'^(?:(?:请问|请|麻烦|能否|能不能|可以)?(?:帮我|帮忙)|请问|请|麻烦|能否|能不能|可以|'
+    r'(?:(?:can|could|would|will)\s+you\s+)?please\b|(?:can|could|would|will)\s+you\b)'
+    r'[\s，,:：]*', re.I)
+READ_ONLY_SCOPE = re.compile(r'^(?:只读|先只|翻译|translate\b|read[-_ ]only\b|review only\b)', re.I)
+READONLY = re.compile(
+    r'^(?:(?:先|再|然后)?(?:评估|调研|解释|审计|检查|分析|查看|说明|查询|告诉我|看一下)|'
+    r'(?:explain|review|audit|analy[sz]e|check|status of|tell me|show me|describe)\b)', re.I)
+# Request prefixes such as "Could you" are stripped before testing auxiliaries.
+INTERROGATIVE = re.compile(
+    r'^(?:am|is|are|was|were|do|does|did|have|has|had|can|could|will|would|should|must|may|might)\b|'
+    r'^(?:(?:explain|describe|tell me|show me)\s+)?(?:what|why|who|whose|when|where|which|whether)\b|'
+    r'\bhow\b|如何|怎么|怎样|为什么', re.I)
+QUESTION = re.compile(
+    INTERROGATIVE.pattern + r'|是否|有哪些|能否|到哪|什么|多少|[吗呢么]$|'
+    r'([\u3400-\u9fff]{1,2})[不没]\1|(?:进度|进展)\s*(?:了|情况)?$', re.I)
+STATUS_TOPIC = re.compile(r'进度|进展|\b(?:progress|status)\b', re.I)
+CONDITION = re.compile(
+    r'^(?:(?:如果|若|如)?(?:发现|存在|有|出现).+?(?:就|则|的话|(?=请))|必要时|'
+    r'(?:如果|若|如)?有(?:问题|错误|缺陷)|if (?:needed|necessary|required)\b)\s*', re.I)
+ACTION = re.compile(
+    r'^(?:请|直接|进行|执行|帮我|尝试|再|先|马上|立即|please\s+)*'
+    r'(?:(?:修复|修改|解决|实施|实现|重构|开发|提交|推送|新增|添加|更新|调整)'
+    r'(?!\s*(?:是否|有没有|了吗|过的|后的|前的|了|过|的|结果|记录|情况|得怎么样|时间))'
+    r'|(?:fix|modify|implement|edit|update|push|commit|refactor|add)\b)', re.I)
+REQUEST_END = re.compile(r'(?<!不要)(?<!不)(?<!别)(?:修复|修改|调整|解决|重构)一下$')
+SEQUENCE = re.compile(r'(?:并且?|然后|之后|随后|接着|再|后|\band\b|\bthen\b)\s*', re.I)
+EXPLANATION = re.compile(SEQUENCE.pattern + r'(?:解释|说明|告诉我|explain\b|describe\b)', re.I)
+SENTENCE = re.compile(r'[。！!；;\n]+|(?<=[?？])|\.(?=\s|$)')
+COMMA = re.compile(r'[，,]+')
+RESOLVE = re.compile(r'^(?:按(?:照)?.{0,30}(?:建议|计划|方案)[，, ]*)?(?:先)?解决')
 NEW_TASK = re.compile(r'^\s*(?:新任务|新需求|另一个任务|new task)\s*[:：]\s*\S', re.I)
 PAUSE = re.compile(r'^(?:停止|暂停|取消|stop|pause|cancel)(?:\b|任务|开发|执行|一下|工作|$)', re.I)
 APPROVE = re.compile(r'(?:批准计划|approve plan) ([0-9a-f]{64})')
@@ -862,6 +893,54 @@ def development_text(prompt):
     return note.lstrip() if footer else prompt
 
 
+def intent_clauses(text):
+    for sentence in SENTENCE.split(text):
+        # Commas inside an explicit question can separate steps of the same
+        # inquiry ("How can I reproduce, then fix this?").
+        if sentence.endswith(('?', '？')) and INTERROGATIVE.match(sentence.strip()):
+            yield sentence
+        else:
+            yield from COMMA.split(sentence)
+
+
+def prompt_intent(prompt):
+    """Classify the user note only. Unknown text never grants write authority."""
+    text = REQUEST_PREFIX.sub('', development_text(prompt).strip())
+    if NEW_TASK.match(prompt):
+        return 'develop'
+    if READ_ONLY_SCOPE.match(text):
+        return 'read'
+    read = False
+    for index, part in enumerate(intent_clauses(text)):
+        marked = part.endswith(('?', '？'))
+        clause = REQUEST_PREFIX.sub('', part.rstrip('?？').strip())
+        if not clause:
+            continue
+        # "How to reproduce and fix" describes a question. An imperative in
+        # an earlier or later clause ("review and fix, then explain how") wins.
+        # A leading verb can name the subject of a question (开发任务的进度如何).
+        # Only split off an explicit explanation, never a bare 后 or 并 in a noun.
+        request = EXPLANATION.split(clause, maxsplit=1)[0]
+        action = CONDITION.sub('', request)
+        if not QUESTION.search(request) and (REQUEST_END.search(request) or
+                ((index or DEV.search(request) or action != request) and ACTION.match(action))):
+            return 'develop'
+        # Once a question starts, all subsequent steps in this clause belong
+        # to it. A new clause may still contain an independent instruction.
+        inquiry = INTERROGATIVE.search(clause)
+        for link in SEQUENCE.finditer(clause):
+            if inquiry and inquiry.start() < link.start():
+                break
+            following = CONDITION.sub('', clause[link.end():])
+            if ACTION.match(following) and not QUESTION.search(EXPLANATION.split(following, maxsplit=1)[0]):
+                return 'develop'
+        if marked or READONLY.match(clause) or QUESTION.search(clause) or STATUS_TOPIC.search(clause):
+            read = True
+        elif not read and (DEV.search(clause) or RESOLVE.match(clause)):
+            return 'develop'
+    return 'read' if read else 'unknown'
+
+
 def stop(state, store):
     sid = current_source(state)
     reasons = completion_reasons(state, store, sid)
@@ -956,7 +1035,7 @@ def mode_context(state, event, store):
     name = event['hook_event_name']
     enabled = state.get('mcc_enabled', True)
     command = None
-    if name == 'UserPromptSubmit' and not event.get('agent_id'):
+    if grillme.direct_prompt(event):
         command = MCC_COMMAND.fullmatch(event.get('prompt', '').strip())
     if command:
         action = command[1]
@@ -1004,13 +1083,14 @@ def hook(event, directory):
             pause(state)
             return {'systemMessage': 'MyCodexConfig: paused; no automatic continuation.'}
         if name == 'UserPromptSubmit':
-            prompt = event.get('prompt', '')
-            if PAUSE.search(prompt.strip()):
+            if not grillme.direct_prompt(event):
+                return context(name, base_context(state, directory))
+            prompt = event['prompt'].strip()
+            if PAUSE.search(prompt):
                 pause(state)
                 return {}
-            # A recovery prompt, including a redelivery, never changes workflow authority or budget.
-            if prompt.startswith(RECOVERY_MARKER): return context(name, base_context(state, directory))
-            state['turn_readonly'] = bool(READONLY.search(prompt))
+            intent = prompt_intent(prompt)
+            state['turn_readonly'] = intent == 'read'
             resume = RESUME.fullmatch(prompt.strip().lower())
             if state.get('paused'):
                 if not resume: return {}
@@ -1021,8 +1101,7 @@ def hook(event, directory):
                 reset_recovery(state)
             if grillme.answer(state, event):
                 return context(name, 'GrillMe answer recorded. Use status for the receipt and update the round.')
-            intent = development_text(prompt)
-            development = DEV.search(intent) and not READONLY.search(intent)
+            development = intent == 'develop'
             if NEW_TASK.match(prompt) or (development and state['phase'] == 'verified'):
                 reset_task(state, store)
             elif not state['active'] and development:

@@ -45,6 +45,33 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
         return json.loads(result.stdout)
 
+    def test_discover_only_explicit_files_with_stable_hints(self):
+        args = ['--discover', APP, '--discover', CORE]
+        run = invoke(*args, candidates=[])
+        rows = self.output(run)['snippets']
+        self.assertEqual(run.stdout, invoke('--discover', CORE, '--discover', APP,
+                                           '--discover', APP, candidates=[]).stdout)
+        found = {row['role']: row for row in rows}
+        self.assertEqual(found['caller']['path'], APP)
+        self.assertIn('dispatch(&Current)', found['caller']['text'])
+        self.assertEqual(found['interface']['line'], 1)
+        self.assertTrue(all(s['evidence'] == 'hint' and s['origins'] == ['search'] for s in rows[1:]))
+        self.assertNotIn('implementation', found)
+        self.assertNotIn(APP.encode(), invoke('--discover', CORE, candidates=[]).stdout)
+
+    def test_discovery_limits_and_private_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'm.py').write_text('def action(): pass')
+            (root / 'c.py').write_text('action() # SENTINEL\n' * 257)
+            (root / 'auth.json').write_text('action() # SENTINEL')
+            (root / 'link').symlink_to('c.py')
+            for path in ('c.py', 'auth.json', '../m.py', 'link'):
+                run = invoke('--discover', path, root=root, focus=span('m.py', 1), candidates=[])
+                self.assertEqual(run.returncode, 2)
+                self.assertEqual(json.loads(run.stdout)['status'], 'BLOCKED')
+                self.assertNotIn(b'SENTINEL', run.stdout + run.stderr)
+
     def test_only_related_active_spans(self):
         for features, selected in [((), 'Basic'), (('--feature', 'nav-adapter/alternate'), 'Alternate')]:
             report = self.output(invoke(*features))

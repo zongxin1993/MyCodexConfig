@@ -23,6 +23,8 @@ python3 tools.py context --root examples/rust-navigation-evidence \
   --budget 2048
 ```
 
+When only filenames are known, repeat `--discover FILE` to find individual matching lines in those files. These are search hints. Combine with explicit spans if useful. Use a separate explicit-span request for workspace navigation with `--toolchain`.
+
 Use an authorized project root and relative UTF-8 text files. Line numbers are one-based and inclusive. Omit `end` for a single line. Specify `--symbol` for an ambiguous focus, otherwise the first recognized declaration or first word is used. Candidate origins are `explicit` (default), `search`, `ast` and `architecture`. No role labels are required. Use one declaration or test per span, including its relevant guard. Limit input to 256 candidates, 64 files including the focus, 512 KiB per file and 4 MiB total. Never submit private material. Invalid sources fail the request.
 
 The helper orders target, interface, implementation, caller, constraint and test snippets, prioritizing direct navigation over textual hints. It merges identical ranges. Check `missing`, `trimmed` and `navigation` before relying on coverage. The output budget includes UTF-8 JSON metadata and newline (default 8192 bytes, maximum 24000). Reduce the focus or increase the budget if the target cannot fit. Follow only consequential gaps with native reads.

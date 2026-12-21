@@ -12,13 +12,17 @@ esac
 report=$PWD/pf-$lane.json
 : > "$report"
 runner=0
-(cd "$here" && promptfoo eval -c "$config" --no-table --no-share -j 1 -o "$report") || runner=$?
-# Only the negative mock fixtures are expected to fail assertions (exit 100).
-if [[ $runner != 0 && ( $lane != mock || $runner != 100 ) ]]; then
+(cd "$here" && promptfoo eval --no-cache -c "$config" --no-table --no-share -j 1 -o "$report") || runner=$?
+# Promptfoo still exports a complete report on ordinary assertion failures.
+if [[ $runner != 0 && $runner != 100 ]]; then
   exit "$runner"
 fi
 if [[ $lane == mock ]]; then
   "$python" "$here/check_separation.py" "$report"
 else
-  "$python" "$here/check_ab.py" "$report" --strict-delta --delta "${STRICT_DELTA:-0}" | tee -a "${GITHUB_STEP_SUMMARY:?}"
+  comparison=0
+  "$python" "$here/check_ab.py" "$report" --require-receipts --strict-delta --delta "${STRICT_DELTA:-0}" |
+    tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}" || comparison=$?
+  if [[ $runner != 0 ]]; then exit "$runner"; fi
+  exit "$comparison"
 fi

@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -252,21 +253,39 @@ def nonnegative(value):
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
 
+def arms(manifest):
+    if 'groups' not in manifest:
+        return GROUPS
+    groups = manifest['groups']
+    require(isinstance(groups, dict) and len(groups) == 2, 'Expected two versioned groups')
+    for label, revision in groups.items():
+        require(isinstance(label, str) and re.fullmatch(r'[a-z][a-z0-9_]{0,31}', label)
+                and isinstance(revision, str)
+                and (revision == 'plain' if label == 'native' else re.fullmatch('[a-f0-9]{40}', revision)),
+                'Expected a group name and frozen commit or native/plain')
+    require(len(set(groups.values())) == 2, 'Duplicate group revision')
+    # JSON key order must not reverse the sign of a comparison.
+    return tuple(sorted(groups, key=lambda name: (name != 'native', name == 'master', name)))
+
+
 def index_trials(manifest, sources):
-    require(isinstance(manifest, dict) and set(manifest) == {'repeat', 'settings', 'trials'},
+    require(isinstance(manifest, dict) and set(manifest) - {'groups'} == {'repeat', 'settings', 'trials'},
             'Expected repeat, settings and trials')
+    groups = arms(manifest)
+    extra = {'revision'} if 'groups' in manifest else set()
+    used = set()
     settings, repeat = manifest['settings'], manifest['repeat']
     require(type(repeat) is int and 1 <= repeat <= 5 and isinstance(manifest['trials'], list),
             'Invalid trial count')
     require(isinstance(settings, dict) and set(settings) == {'model', 'permissions', 'budget'}
             and all(isinstance(settings[k], str) and settings[k].strip() for k in ('model', 'permissions'))
             and nonnegative(settings['budget']) and settings['budget'] > 0, 'Invalid shared settings')
-    keys = {(task, i, group) for task in TASKS for i in range(repeat) for group in GROUPS}
+    keys = {(task, i, group) for task in TASKS for i in range(repeat) for group in groups}
     indexed = {}
     for row in manifest['trials']:
         require(isinstance(row, dict) and set(row) == {
             'task', 'trial', 'group', 'identity', 'settings', 'attempts', 'delivered',
-            'seconds', 'cost_usd', 'interventions'}, 'Missing or unexpected trial fields')
+            'seconds', 'cost_usd', 'interventions'} | extra, 'Missing or unexpected trial fields')
         task, trial, group = key = row['task'], row['trial'], row['group']
         require(type(trial) is int and isinstance(task, str) and isinstance(group, str)
                 and key in keys and key not in indexed, 'Unexpected or duplicate trial')
@@ -278,15 +297,23 @@ def index_trials(manifest, sources):
         require(isinstance(attempts, list) and len(attempts) <= 10 and row['delivered'] is bool(attempts)
                 and all(isinstance(p, str) and p and not Path(p).is_absolute()
                         and '..' not in Path(p).parts for p in attempts), 'Invalid delivery or candidate paths')
+        if extra:
+            require(row['revision'] == manifest['groups'][group], 'Mismatched revision')
+        for attempt in attempts:
+            path = Path(attempt)
+            require(path.parts and path not in used, 'Candidate path invalid or reused')
+            used.add(path)
         indexed[key] = row
     require(indexed.keys() == keys, 'Missing paired trials')
     return indexed
 
 
-def summarize(rows):
+def summarize(rows, arms_used=GROUPS):
     # All arms contain every predeclared repetition of every task.
     def aggregate(items):
-        return dict(first=sum(r['first'] for r in items) / len(items),
+        return dict(total=len(items), first_count=sum(r['first'] for r in items),
+                    final_count=sum(r['final'] for r in items),
+                    first=sum(r['first'] for r in items) / len(items),
                     final=sum(r['final'] for r in items) / len(items),
                     repairs=sum(max(0, len(r['attempts'])-1) for r in items),
                     undelivered=sum(not r['delivered'] for r in items),
@@ -296,9 +323,9 @@ def summarize(rows):
                     else sum(r['cost_usd'] for r in items))
 
     by_task = {task: {group: aggregate([r for r in rows if r['task'] == task and r['group'] == group])
-                      for group in GROUPS} for task in TASKS}
+                      for group in arms_used} for task in TASKS}
     summary = {}
-    for group in GROUPS:
+    for group in arms_used:
         summary[group] = aggregate([r for r in rows if r['group'] == group])
         for phase in ('first', 'final'):
             summary[group][phase] = sum(groups[group][phase] for groups in by_task.values()) / len(by_task)
@@ -309,7 +336,7 @@ def summarize(rows):
     indexed = {(r['task'], r['trial'], r['group']): r for r in rows}
     trial_ids = sorted({r['trial'] for r in rows})
     paired = {}
-    for left, right in [('p0', 'native'), ('p1', 'native'), ('p1', 'p0')]:
+    for left, right in [(name, earlier) for i, name in enumerate(arms_used) for earlier in arms_used[:i]]:
         comparison = paired[left+'-'+right] = {}
         for phase in ('first', 'final'):
             details = {}
@@ -341,7 +368,10 @@ def compare(repo, directory, manifest, results=None):
             measure(name, files, external=True, evidence=attempt)
         trial.update(first=bool(attempts and attempts[0]['status'] == 'PASS'),
                      final=bool(attempts and attempts[-1]['status'] == 'PASS'))
-    return summarize(results)
+    report = summarize(results, arms(manifest))
+    if 'groups' in manifest:
+        report['groups'] = manifest['groups']
+    return report
 
 
 def unique_fields(pairs):

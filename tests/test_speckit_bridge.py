@@ -60,6 +60,19 @@ class SpeckitBridgeTests(unittest.TestCase):
         self.assertEqual(stories["US-1"]["clarification"]["examples"][1]["kind"], "negative")
         self.assertEqual(len(stories["US-1"]["clarification"]["examples"]), 2)
 
+    def test_each_scenario_has_a_separate_link_and_fallback_stays_available(self):
+        from workflow.contract import validate_behavior_links
+        draft, _ = speckit_bridge.build_contract(self.spec)
+        ac = {a['id']: a for a in draft['plan']['acceptance']}
+        self.assertEqual(set(ac), {'AC-US-1', 'AC-US-1-E2', 'AC-US-2', 'AC-FR-001', 'AC-FR-002'})
+        self.assertEqual(ac['AC-US-1-E2']['examples'], ['US-1-E2'])
+        self.assertIn('an empty file', ac['AC-US-1-E2']['criterion'])
+        self.assertEqual(validate_behavior_links(draft['requirements'], draft['plan']), [])
+        self.spec.write_text(SPEC.split('1. **Given**')[0] + '\n## Requirements\n- FR-001: Must read.\n')
+        draft, _ = speckit_bridge.build_contract(self.spec)
+        self.assertEqual(draft['plan']['acceptance'][-1]['examples'], ['US-1-E1'])
+        self.assertEqual(check(draft, 'contract'), [])
+
     def test_optional_requirements_are_not_required(self):
         _, _, order = speckit_bridge.parse_spec(self.spec)
         contract, _ = speckit_bridge.build_contract(self.spec)

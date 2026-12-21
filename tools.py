@@ -48,6 +48,8 @@ def main():
     a.add_argument('--focus', required=True, type=json.loads)
     a.add_argument('--symbol', help='Explicit identifier within the focus span')
     a.add_argument('--candidates', default=[], type=json.loads)
+    a.add_argument('--discover', action='append', default=[], metavar='FILE',
+                   help='Find candidate lines in this worktree file (repeatable, text hints only)')
     a.add_argument('--budget', type=int, default=8192)
     a.add_argument('--feature', action='append', default=[])
     a.add_argument('--toolchain', help='Opt into isolated Rust navigation at the Cargo workspace root')
@@ -67,7 +69,7 @@ def main():
             from workflow.task_context import context
             sys.stdout.buffer.write(context(root, args.focus, args.candidates, source, budget=args.budget,
                                             features=args.feature, toolchain=args.toolchain,
-                                            symbol=args.symbol))
+                                            symbol=args.symbol, discover=args.discover))
             return 0
         if args.action == 'ast':
             if not 1 <= len(args.files) <= 64: raise ValueError('Select 1..64 explicit files')

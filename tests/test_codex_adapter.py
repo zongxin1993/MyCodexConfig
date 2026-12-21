@@ -63,7 +63,16 @@ class InstallerTests(unittest.TestCase):
                 return json.loads(subprocess.check_output(argv, cwd=home, text=True,
                     input=json.dumps(dict(event, session_id='installed-test', cwd=str(home)))))
             invoke('hook', hook_event_name='SessionStart', source='startup')
+            self.assertTrue(invoke('status')['mcc_enabled'])
+            invoke('hook', hook_event_name='UserPromptSubmit', prompt='不使用 MCC')
             invoke('hook', hook_event_name='UserPromptSubmit', prompt='Implement a feature')
+            self.assertFalse(invoke('status')['mcc_enabled'])
+            invoke('hook', hook_event_name='UserPromptSubmit', prompt='启动 MCC')
+            self.assertTrue(invoke('status')['mcc_enabled'])
+            invoke('hook', hook_event_name='UserPromptSubmit', prompt='Implement a feature')
+            self.assertFalse(invoke('status')['grill']['complete'])
+            self.assertIn('GrillMe', ' '.join(invoke('status')['missing']))
+            self.assertFalse((release / 'adapters/codex').exists())
             invoke('hook', hook_event_name='PostToolUse', tool_name='exec_command',
                    tool_input={'cmd': 'cat ' + str(ref)}, tool_response={'output': ref.read_text()})
             self.assertTrue(invoke('status')['grill']['task'])

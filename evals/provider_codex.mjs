@@ -9,36 +9,6 @@ import { fileURLToPath } from "node:url";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-function codexHome(variant) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "mcc-eval-home-"));
-  fs.mkdirSync(path.join(home, "skills"), { recursive: true });
-  const model = process.env.EVAL_MODEL || "qwen3.8-flash-next";
-  const base = process.env.EVAL_BASE_URL || "http://127.0.0.1:4000/v1";
-  const config = [
-    `model = ${JSON.stringify(model)}`,
-    `model_provider = "evalbridge"`,
-    `model_context_window = 131072`,
-    `approval_policy = "never"`,
-    `sandbox_mode = "workspace-write"`,
-    "",
-    "[sandbox_workspace_write]",
-    "exclude_slash_tmp = true",
-    "exclude_tmpdir_env_var = true",
-    "",
-    `[model_providers.evalbridge]`,
-    `name = "evalbridge"`,
-    `base_url = ${JSON.stringify(base)}`,
-    `env_key = "EVAL_BRIDGE_KEY"`,
-    `wire_api = "responses"`,
-    "",
-  ].join("\n");
-  fs.writeFileSync(path.join(home, "config.toml"), config);
-  if (variant === "mcc") {
-    fs.cpSync(path.join(REPO, "skills"), path.join(home, "skills"), { recursive: true });
-  }
-  return home;
-}
-
 export class CodexAgentProvider {
   // promptfoo instantiates custom classes as new Class({id, config, env}).
   constructor(providerSpec = {}) {
@@ -54,6 +24,7 @@ export class CodexAgentProvider {
     fs.cpSync(path.join(REPO, "evals/fixtures", task), work, { recursive: true });
     let finalMessage = "";
     let elapsedMs = 0;
+    let evidence = {};
     const started = Date.now();
     if (this.options.mock === true) {
       finalMessage = execFileSync(
@@ -67,28 +38,22 @@ export class CodexAgentProvider {
         fs.mkdirSync(path.join(work, "scripts"), { recursive: true });
         fs.copyFileSync(path.join(REPO, bridge), path.join(work, bridge));
       }
-      const home = codexHome(variant);
-      const env = { ...process.env, CODEX_HOME: home, PWD: work };
-      delete env.MCC_REPO;
       try {
-        finalMessage = execFileSync(
-          process.env.EVAL_CODEX_BIN || "codex",
-          ["exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "--", prompt],
-          {
-            cwd: work,
-            env,
-            encoding: "utf8",
-            timeout: Number(process.env.EVAL_TASK_TIMEOUT_MS || 600000),
-            maxBuffer: 32 * 1024 * 1024,
-          }
+        const timeout = Number(process.env.EVAL_TASK_TIMEOUT_MS || 600000);
+        const output = execFileSync(
+          process.env.PROMPTFOO_PYTHON || "python3",
+          ["-B", path.join(REPO, "evals/isolated_codex.py"), work, variant, String(timeout / 1000)],
+          { cwd: work, encoding: "utf8", input: prompt, timeout: timeout + 60000,
+            maxBuffer: 32 * 1024 * 1024 }
         );
+        const { message, ...details } = JSON.parse(output);
+        finalMessage = message;
+        evidence = details;
       } catch (error) {
         return {
           error: "Codex execution failed: " + (error.code || error.signal || error.status || "unknown"),
           metadata: { task, variant },
         };
-      } finally {
-        fs.rmSync(home, { recursive: true, force: true });
       }
     }
     elapsedMs = Date.now() - started;
@@ -100,7 +65,7 @@ export class CodexAgentProvider {
         final_message: finalMessage.slice(-8000),
         elapsed_ms: elapsedMs,
       }),
-      metadata: { task, variant },
+      metadata: { task, variant, ...evidence },
     };
   }
 }

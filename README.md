@@ -6,11 +6,15 @@
 
 可信 Guard 会检查规程读取、任务记录和逐轮答复关联。澄清内容变化后需重新登记计划、审批和审查。旧任务也需要补齐记录。独立审查负责核对答复含义和遗漏。未启用可信 hooks 时只能按指引执行，无法证明门禁生效。只读问答和关闭 MCC 的会话免除该流程。
 
+“审计当前还有哪些需求和功能没有实现”之类的只读询问会保留原任务和验收记录。“审计并修复”会按开发请求处理。需要明确切换任务时使用 `新任务：`。会话开关、计划批准和 GrillMe 答复仅接受直接用户事件，恢复消息和工具派生事件没有相同权限。
+
 ## 从需求示例到验收
 
 有多种合理解释时，用一个能区分结果的例子澄清。例如同一请求键换了内容，究竟要拒绝还是覆盖，先查现有规则再决定是否提问。原生项目可在已有 GrillMe 记录里按需使用 `rules`。可移植项目沿用 `clarification.examples`。[示例契约](examples/contract.mapped.json) 中两个行为任务复用查询逻辑，通过 `depends_on`、`acceptance` 和 `examples` 关联任务、验收和例子。旧格式仍然可用。
 
 用 `python3 -m workflow.traceability --baseline old.json --current new.json --policy examples/project-quality.python.json` 查看任务、验收、示例及引用变化。核对变更前后的实际覆盖，区分等价替换和降低要求。整组通过不会自动标记单条验收通过。
+
+Spec Kit 草案为每条 FR 和每个编号的 Given/When/Then 场景创建单独验收。按任务的 `acceptance` 和验收的 `examples` 回查原例。无场景的故事会生成待复核的回退例子，批准保持 PENDING。
 
 ## 按需缩小上下文和验证高风险规则
 
@@ -34,15 +38,19 @@ python3 tools.py context --root examples/rust-navigation-evidence \
 
 默认选中 `Basic`、调用方 `output` 和 `dispatch_contract`，排除无关的同名函数和 `profile_specific`。追加 `--feature nav-adapter/alternate` 后，`Basic` 仍实现接口，`Selected` 改指 `Alternate`。只在需要语义证据时添加 `--toolchain` 和实际 Rust 工具链目录。缺少工具时核对降级原因并回到源码验证。详见[输入、预算和证据边界](skills/codex-execution/references/verification.md#task-context)。
 
+只知道候选文件时，可将上例的 `--candidates` 和数组换为 `--discover nav-core/src/lib.rs --discover nav-app/src/lib.rs`。该模式只在指定文件内查找声明和引用，结果标为提示。需要 Rust 导航时请对选定的行段单独运行。
+
 涉及状态转换或跨需求归属时，先写出预期和反例，再按风险选择属性测试或定向变异。MCC 自身的生成测试会检查漏答、过期答复、依赖图和示例归属。四项故障探针检查旧计划批准失效、完成证据、未决问题和跨需求引用。它们沿用现有 CI 作业，其他项目按自己的工具和规则验证。
 
 ## 离线评测与技能对照
 
 运行 `bash evals/run_ci.sh mock` 需要 Promptfoo 和 Python。离线组要求四题的正负样本逐一配对，不能用执行崩溃充当负样本。题目和固定评分规则在 [evals](evals/) 中，检查 CSV 和日志行为、指定源码的审查证据及 Spec Kit 原文。固定样题只覆盖约定的表达，无法保证任意自然语言语义正确。
 
-手动触发的 A/B 组比较 Codex 加载 MCC 技能前后的表现，不含完整 Guard。两组均使用 Codex 的 workspace-write 沙箱。Spec Kit 桥接脚本复制到临时目录，评分器从仓库读取原始规格。先验证两组任务和试次匹配，按题计算试次均值再等权汇总。重复运行使用从 0 开始的 repeatIndex，缺失、重复、执行异常或均值退化会阻塞。真实模型评测和 Desktop 实测需要单独报告。
+手动触发的 A/B 组比较 Codex 加载 MCC 技能前后的表现，不含完整 Guard。两组使用相同的 Codex 命名权限配置，只允许写入本题工作目录，并分别验证评分材料不可读。Spec Kit 桥接脚本复制到临时目录，评分器从仓库读取原始规格。先验证两组任务和试次匹配，按题计算试次均值再等权汇总。重复运行使用从 0 开始的 repeatIndex，缺失、重复、执行异常或均值退化会阻塞。真实模型评测和 Desktop 实测需要单独报告。
 
-用 `python3 scripts/evaluate_history.py --calibrate` 回放三个真实工程任务。见[历史任务与候选对照](docs/validation/engineering-history.md)。校准能验证评分方法，模型效果需要单独收集真实候选。
+用 `python3 scripts/evaluate_history.py --calibrate` 回放三个真实工程任务。见[历史任务与候选对照](docs/validation/engineering-history.md)。校准能验证评分方法，使用独立的评测网关和干净的受测检出，运行 `python3 -B -m evals.collect_history /tmp/new-private-results --commit "$(git rev-parse HEAD)"` 收集真实配对候选。
+
+仓库的 `adapters/codex` 仅用于独立协议试验。带 `method` 的通知保留为 `server_notification`，具名的 `type=item.completed` 命令事件才可关联快照。假服务初始化不能验证真实 Desktop 回合。适配器不随默认安装发布，避免它和 Guard 同时负责状态变化。
 
 ## 会话开关
 

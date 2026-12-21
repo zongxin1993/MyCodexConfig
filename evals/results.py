@@ -18,7 +18,22 @@ def rejected_by_fixture(grading):
             and str(grading.get('reason', '')).startswith('fixture rejected:'))
 
 
-def matrix(path, variants):
+def verify_sessions(rows):
+    sessions, inventories, settings = set(), {}, set()
+    for row in rows:
+        meta = row['metadata']
+        session, variant, skills = meta['session'], meta['variant'], meta['skills']
+        require(isinstance(session, str) and session and session not in sessions, 'missing or reused session')
+        sessions.add(session)
+        require(isinstance(skills, dict) and bool(skills) == (variant == 'mcc')
+                and inventories.setdefault(variant, skills) == skills, 'inconsistent skill installation')
+        config = (meta['model'], meta['version'], meta['profile'])
+        require(all(isinstance(v, str) and v for v in config), 'missing execution settings')
+        settings.add(config)
+    require(len(settings) == 1, 'mixed model, CLI or permissions')
+
+
+def matrix(path, variants, require_receipts=False):
     try:
         rows = json.loads(Path(path).read_text(encoding='utf8'))['results']['results']
         require(isinstance(rows, list) and rows, 'missing evaluation rows')
@@ -58,6 +73,8 @@ def matrix(path, variants):
         for variant, tasks in grouped.items():
             for task, bucket in tasks.items():
                 require(bucket.keys() == trials, f'missing or unpaired results for {variant}/{task}')
+        if require_receipts or any('session' in row['metadata'] for row in rows):
+            verify_sessions(rows)
         return grouped
     except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
         raise SystemExit(f'Invalid evaluation: {exc}') from exc

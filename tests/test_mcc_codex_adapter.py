@@ -1,24 +1,45 @@
-import json, sys
+import sys
+import tempfile
+import unittest
 from pathlib import Path
-from workflow.events import AgentEvent
-from workflow.ledger import EvidenceLedger
-from workflow.state import State, WorkflowState
-from workflow.policy import Decision
+
 from adapters.codex import CodexAdapter, CodexTransport, map_codex_event
+from workflow.ledger import EvidenceLedger
+from workflow.state import WorkflowState
 
-def test_protocol_mapping():
-    assert map_codex_event({'id':'1','result':{}}, 'T').type == 'rpc_response'
-    assert map_codex_event({'method':'configWarning','params':{}}, 'T').type == 'server_notification'
 
-def test_transport_initialize_with_fake_server(tmp_path):
-    script="import sys,json; [print(json.dumps({'id':json.loads(x)['id'],'result':{}}),flush=True) for x in sys.stdin]"
-    adapter=CodexAdapter('T', EvidenceLedger(tmp_path/'.quality/events.jsonl'))
-    t=CodexTransport([sys.executable,'-c',script],adapter); t.start(); assert t.initialize()['id']=='1'; t.close()
+class CodexAdapterTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.ledger = EvidenceLedger(self.root / '.quality/events.jsonl')
 
-def test_snapshot_bound_command_and_turn(tmp_path):
-    (tmp_path/'factor.py').write_text('x=1\n')
-    ledger=EvidenceLedger(tmp_path/'.quality/events.jsonl')
-    a=CodexAdapter('T',ledger,WorkflowState('T'),tmp_path)
-    a.ingest({'type':'item.completed','item':{'type':'command_execution','exit_code':0}})
-    summary=a.complete_turn({'status':'PASS'})
-    assert summary.payload['command_evidence'][0]['payload']['source_snapshot_id']
+    def test_protocol_mapping(self):
+        self.assertEqual(map_codex_event({'id': '1', 'result': {}}, 'T').type, 'rpc_response')
+        for method in ('configWarning', 'item/completed'):
+            self.assertEqual(map_codex_event({'method': method, 'params': {}}, 'T').type,
+                             'server_notification')
+
+    def test_transport_initialize_with_fake_server(self):
+        script = """import sys, json
+for line in sys.stdin:
+    request = json.loads(line)
+    if 'id' in request:
+        print(json.dumps({'id': request['id'], 'result': {}}), flush=True)
+"""
+        transport = CodexTransport([sys.executable, '-c', script], CodexAdapter('T', self.ledger))
+        transport.start()
+        with transport.process as process:
+            try:
+                self.assertEqual(transport.initialize()['id'], '1')
+            finally:
+                transport.close()
+        self.assertIsNotNone(process.returncode)
+
+    def test_snapshot_bound_command_and_turn(self):
+        (self.root / 'factor.py').write_text('x=1\n')
+        adapter = CodexAdapter('T', self.ledger, WorkflowState('T'), self.root)
+        adapter.ingest({'type': 'item.completed', 'item': {'type': 'command_execution', 'exit_code': 0}})
+        summary = adapter.complete_turn({'status': 'PASS'})
+        self.assertTrue(summary.payload['command_evidence'][0]['payload']['source_snapshot_id'])

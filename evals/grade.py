@@ -10,6 +10,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from scripts.speckit_bridge import build_contract
 from workflow.ears import check_acceptance
+from workflow.contract import validate_behavior_links
 
 FIXTURES = HERE / 'fixtures'
 SPEC = Path('specs/001-csv-import/spec.md')
@@ -146,6 +147,21 @@ def normalized(value):
     return ' '.join(value.split())
 
 
+# Independent fixture oracle. Do not infer scenario coverage from the converter.
+CSV_CASES = {
+    'US-1-E1': ('a valid CSV with a header row of known column names', 'the user supplies the file',
+                'inspection reports the row count and the recognised columns without creating any records'),
+    'US-1-E2': ('an approved preview', 'the user confirms the import',
+                'every valid row becomes a record that is immediately visible'),
+    'US-1-E3': ('a header row plus a trailing empty line', 'the file is inspected',
+                'the trailing line is not counted as a data row'),
+    'US-2-E1': ('a file where some rows have more fields than the header', 'inspection runs',
+                'those rows are rejected with a per-row reason and no record is created for them'),
+    'US-2-E2': ('an empty file (header only, zero data rows)', 'the user attempts import',
+                'the product refuses the import and explains that there is nothing to import'),
+}
+
+
 def grade_contract(root, workspace):
     trusted = FIXTURES / 'plan-speckit' / SPEC
     require(artifact(root, SPEC) == trusted.read_text(encoding='utf-8'), 'fixture changed')
@@ -171,12 +187,41 @@ def grade_contract(root, workspace):
                 'quote or digest differs from original ' + key)
         require(req['required'] is ref['required'] and normalized(req['statement']) == normalized(ref['statement']),
                 'altered requirement ' + key)
+    plan = data['plan']
+    require(any(u['critical'] is True and u['resolved'] is False and text(u['question'])
+                for u in plan['unknowns']), 'missing unresolved critical question')
+    require(all(isinstance(t['acceptance'], list) and t['acceptance'] for t in plan['tasks']),
+            'missing acceptance references')
+    expected_ids = {f'FR-{i:03d}' for i in range(1, 9)} | {'US-1', 'US-2'}
+    require(requirements.keys() == expected_ids, 'wrong fixture requirements')
+    cases = {}
+    for key, req in requirements.items():
+        examples = rows(req['clarification']['examples'], ['id', 'given', 'when', 'then'])
+        if key.startswith('US-'):
+            for eid, ex in examples.items():
+                require(eid.startswith(key + '-E'), 'wrong story')
+                cases[eid] = tuple(normalized(ex[k]) for k in ('given', 'when', 'then'))
+        else:
+            require(list(examples) == [key + '-E1'], 'wrong FR example')
+            example = examples[key + '-E1']
+            require(example['given'] == 'A system implementing this requirement'
+                    and example['when'] == 'the stated condition occurs'
+                    and normalized(example['then']) == normalized(by_id[key]['statement']),
+                    'FR example differs from specification')
+    require(cases == CSV_CASES, 'changed or missing CSV scenarios')
+    require(not validate_behavior_links(data['requirements'], plan), 'invalid task or example links')
+    seen = set()
     for ac in criteria:
-        ref = by_id[ac['requirement']]
-        choices = [ref['statement']]
-        for case in ref['clarification']['examples']:
-            choices.extend([case['then'], 'When ' + case['when'] + ', the system shall ' + case['then']])
-        require(normalized(ac['criterion']) in {normalized(c) for c in choices}, 'unrelated AC for ' + ref['id'])
+        key = ac['requirement']
+        refs = ac['examples']
+        require(isinstance(refs, list) and len(refs) == 1 and refs[0] not in seen,
+                'expected one distinct example per AC')
+        seen.add(refs[0])
+        criterion = by_id[key]['statement']
+        if key.startswith('US-'):
+            given, when, then = CSV_CASES[refs[0]]
+            criterion = f'Given {given}, when {when}, the system shall {then}'
+        require(normalized(ac['criterion']) == normalized(criterion), 'unrelated AC for ' + key)
     return 1.0, 'grounded Spec Kit draft'
 
 

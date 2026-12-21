@@ -10,10 +10,11 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('report')
 parser.add_argument('--strict-delta', action='store_true')
 parser.add_argument('--delta', type=float, default=0.0)
+parser.add_argument('--require-receipts', action='store_true')
 args = parser.parse_args()
 if not 0 <= args.delta <= 1:
     parser.error('delta must be finite in [0, 1]')
-groups = matrix(args.report, ('baseline', 'mcc'))
+groups = matrix(args.report, ('baseline', 'mcc'), args.require_receipts)
 means = {}
 print('task | baseline | mcc')
 for task in TASKS:

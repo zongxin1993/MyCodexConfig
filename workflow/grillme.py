@@ -169,11 +169,20 @@ def parse_answers(body, pending):
     return {key: fingerprint(results.get(key, {'status': 'OPEN'})) for key in pending}
 
 
+RECOVERY_MARKER = '[MyCodexConfig recovery]'
+
+
+def direct_prompt(event):
+    prompt = event.get('prompt')
+    return (event.get('hook_event_name') == 'UserPromptSubmit' and isinstance(prompt, str)
+            and not any(event.get(key) for key in ('agent_id', 'parent_tool_use_id', 'is_recovery'))
+            and not prompt.lstrip().startswith(RECOVERY_MARKER))
+
+
 def answer(state, event):
     info = state.get('grill', {})
     token = info.get('waiting')
-    if (not token or info.get('version') != VERSION or event.get('agent_id')
-            or event.get('parent_tool_use_id') or event.get('is_recovery')):
+    if not token or info.get('version') != VERSION or not direct_prompt(event):
         return False
     text = event['prompt'].strip()
     matched = re.fullmatch(r'(?:答|answer)[ \t]+' + re.escape(token) + r'\s+(.+)', text, re.S)
