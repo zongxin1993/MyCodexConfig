@@ -151,11 +151,255 @@ class GuardTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             send('MCC 状态')
 
+    def grill_read(self):
+        ref = Path(g.__file__).resolve().parents[1] / 'skills/codex-workflow/references/grillme.md'
+        self.event('PostToolUse', tool_name='Bash', tool_input={'command': 'cat ' + str(ref)},
+                   tool_response=ref.read_text())
+        return dict(task=self.action('status')['grill']['task'], goal='Keep integer value',
+                    scope='code.py only', sources=['code.py VALUE'], constraints='No external effects',
+                    acceptance='Value is 1', failure='Reject other values', rounds=[],
+                    clear='User specified exact value and scope')
+
+    def grill(self, record):
+        file = self.wt / '.quality/grill.json'
+        file.parent.mkdir(exist_ok=True)
+        file.write_text(json.dumps(record))
+        return g.cli(argparse.Namespace(action='grill', state_dir=self.states, session=self.session,
+                                         root=self.wt, file=file))['grill']
+
+    def test_grill_required(self):
+        self.action('bind')
+        (self.wt / '.quality').mkdir()
+        (self.wt / '.quality/plan.md').write_text('Plan')
+        (self.wt / '.quality/checks.json').write_text('[["git","status"]]')
+        with self.assertRaisesRegex(ValueError, 'GrillMe'):
+            self.action('plan')
+        data = self.grill_read()
+        with self.assertRaisesRegex(ValueError, 'GrillMe'):
+            self.action('plan')
+        for change in [dict(task='other'), dict(clear=''), dict(sources=[]), dict(unresolved=['which?'])]:
+            with self.assertRaises(ValueError):
+                self.grill(dict(data, **change))
+        self.grill(data)
+        old = self.action('plan')['plan_hash']
+        self.event('SessionStart', source='resume')
+        self.assertEqual(self.action('plan')['plan_hash'], old)
+        self.grill(dict(data, scope='updated scope'))
+        self.event('UserPromptSubmit', prompt='approve plan ' + old)
+        self.assertNotIn('approved', self.state())
+        self.assertNotEqual(self.action('plan')['plan_hash'], old)
+
+    def test_grill_rounds(self):
+        self.action('bind')
+        data = self.grill_read()
+        data.pop('clear')
+        previous = 'wrong'
+        for i in range(2):
+            key = f'Q{i+1}'
+            item = dict(questions=[dict(id=key, question=f'Which value {i}?', recommendation='1', reason='Existing value')])
+            data['rounds'].append(item)
+            token = self.grill(data)['waiting']
+            answer = f'答 {token} {key}=1'
+            for text in (g.RECOVERY_MARKER + answer, '继续', 'MCC 状态', f'答 {previous} {key}=1'):
+                self.event('UserPromptSubmit', prompt=text)
+                self.assertNotIn('receipt', self.action('status')['grill'])
+            self.event('UserPromptSubmit', prompt=answer, agent_id='sub')
+            self.assertNotIn('receipt', self.action('status')['grill'])
+            previous = token
+            with self.assertRaises(ValueError):
+                self.grill(dict(data, rounds=[], clear='Bypass'))
+            item.update(answers={key: dict(status='RESOLVED', decision='1')}, receipt='invented')
+            with self.assertRaises(ValueError):
+                self.grill(data)
+            self.event('UserPromptSubmit', prompt=answer, turn_id=f'answer-{i}')
+            item['receipt'] = self.action('status')['grill']['receipt']
+        self.assertTrue(self.grill(data)['complete'])
+        self.event('UserPromptSubmit', prompt='New task: fix value')
+        self.grill_read()
+        with self.assertRaises(ValueError):
+            self.grill(data)
+
+    def test_grill_per_question_receipts(self):
+        self.action('bind')
+        data = self.grill_read()
+        data.pop('clear')
+        q1 = dict(id='Q1', question='Timeout?', recommendation='30s', reason='Existing setting')
+        q2 = dict(q1, id='Q2', question='Retry?')
+        for invalid in ([q1, q1], [dict(q1, id='')], [dict(question='Missing ID', reason='a', recommendation='b')]):
+            with self.assertRaises(ValueError):
+                self.grill(dict(data, rounds=[dict(questions=invalid)]))
+        item = dict(questions=[q1, q2])
+        data['rounds'].append(item)
+        token = self.grill(data)['waiting']
+        for invalid in ('30秒，重试暂未决定', 'Q3=OK', 'Q1=1; Q1=2', 'Q1=', 'Q1=30秒; Q2=DEFERRED later',
+                        'Q1=30秒; Q2=DEFERRED\tlater', 'Q2=DEFERRED　later', 'Q2=DEFERRED: later',
+                        'Q2=deferred later', 'Q2=NOT_APPLICABLE', 'Q2=RESOLVED\t'):
+            self.event('UserPromptSubmit', prompt=f'答 {token} {invalid}')
+            self.assertNotIn('receipt', self.action('status')['grill'])
+        self.assertFalse(self.action('status')['grill']['complete'])
+        with self.assertRaisesRegex(ValueError, 'GrillMe'):
+            self.action('plan')
+        self.event('UserPromptSubmit', prompt=f'答 {token} Q1=30秒; Q2=重试暂未决定')
+        receipt = self.action('status')['grill']['receipt']
+        with self.assertRaises(ValueError):
+            self.grill(dict(data, rounds=[dict(item, receipt=receipt, answers={
+                'Q1': dict(status='RESOLVED', decision='30秒'),
+                'Q2': dict(status='RESOLVED', decision='重试暂未决定')})]))
+        self.event('UserPromptSubmit', prompt=f'答 {token} Q1=30秒')
+        item['receipt'] = self.action('status')['grill']['receipt']
+        result = dict(status='RESOLVED', decision='30秒')
+        for invalid in (dict(Q1=result), dict(Q1=result, Q2=result),
+                        dict(Q1=dict(result, decision=''), Q2=dict(status='OPEN'))):
+            with self.assertRaises(ValueError):
+                self.grill(dict(data, rounds=[dict(item, answers=invalid)]))
+        with self.assertRaises(ValueError):
+            self.grill(dict(data, rounds=[dict(item, decision='30秒，重试暂未决定')]))
+        item['answers'] = dict(Q1=result, Q2=dict(status='OPEN'))
+        self.assertFalse(self.grill(data)['complete'])
+        with self.assertRaisesRegex(ValueError, 'GrillMe'):
+            self.action('plan')
+        for invalid in ([q1], [dict(q2, question='Substitution?')], [dict(q2, id='Q3')]):
+            with self.assertRaises(ValueError):
+                self.grill(dict(data, rounds=[item, dict(questions=invalid)]))
+        followup = dict(questions=[q2])
+        data['rounds'].append(followup)
+        new = self.grill(data)['waiting']
+        for invalid in (f'答 {token} Q2=yes', f'答 {new} Q1=yes'):
+            self.event('UserPromptSubmit', prompt=invalid)
+            self.assertNotIn('receipt', self.action('status')['grill'])
+        self.event('UserPromptSubmit', prompt=f'答 {new} Q2=no')
+        followup.update(receipt=self.action('status')['grill']['receipt'],
+                        answers=dict(Q2=dict(status='RESOLVED', decision='no')))
+        self.assertTrue(self.grill(data)['complete'])
+        (self.wt / '.quality/plan.md').write_text('30s, no retries')
+        (self.wt / '.quality/checks.json').write_text('[["git","status"]]')
+        self.assertTrue(self.action('plan')['plan_hash'])
+        with self.assertRaises(ValueError):
+            self.grill(dict(data, rounds=[item, followup, dict(questions=[q1])]))
+        item['answers']['Q1']['decision'] = '10秒'
+        with self.assertRaises(ValueError):
+            self.grill(data)
+
+    def test_grill_explicit_exceptions_and_legacy(self):
+        self.action('bind')
+        data = self.grill_read()
+        data.pop('clear')
+        q = dict(id='Q1', question='Cache?', recommendation='No', reason='No cache configured')
+        item = dict(questions=[q, dict(q, id='Q2', question='Long term?')])
+        data['rounds'].append(item)
+        token = self.grill(data)['waiting']
+        self.event('UserPromptSubmit', prompt=f'答 {token} Q1=NOT_APPLICABLE cache absent；Q2=DEFERRED\t本次无影响 下期讨论')
+        item.update(receipt=self.action('status')['grill']['receipt'],
+                    answers=dict(Q1=dict(status='NOT_APPLICABLE', decision='cache absent'),
+                                 Q2=dict(status='DEFERRED', decision='本次无影响 下期讨论')))
+        self.assertTrue(self.grill(data)['complete'])
+        with g.Store(self.states, self.session).locked() as state:
+            state['grill'].pop('version')
+        self.assertFalse(self.action('status')['grill']['complete'])
+        with self.assertRaisesRegex(ValueError, 'New task'):
+            self.grill(data)
+
+    def test_grill_git_queries(self):
+        def query(command):
+            return self.event('PreToolUse', tool_name='Bash',
+                              tool_input={'command': command, 'workdir': str(self.wt)})
+        def verify():
+            for command in ('git grep -n GrillMe HEAD', 'git branch --show-current',
+                            'git ls-remote origin refs/heads/master', 'git -C . grep -n -F GrillMe HEAD'):
+                self.assertEqual(query(command), {}, command)
+            for command in ('git grep --open-files-in-pager=sh x', 'git grep --textconv x',
+                            'git grep -n x HEAD | touch other', 'git branch --show-current > log',
+                            'git branch -D dev', 'git ls-remote --upload-pack=other origin',
+                            'git ls-remote origin --exec=oops', 'git ls-remote ext::other',
+                            'git ls-remote origin refs/heads/master && touch x'):
+                self.assertIn('deny', str(query(command)), command)
+        self.session = 'query'
+        self.event('SessionStart', source='startup')
+        verify()
+        self.event('UserPromptSubmit', prompt='Implement a feature')
+        self.prepare()
+        self.action('check')
+        self.review('code')
+        self.assertIn('VERIFIED', str(self.event('Stop')))
+        verify()
+
+    def test_grill_migration_and_pause(self):
+        self.prepare()
+        with g.Store(self.states, self.session).locked() as state:
+            del state['grill']
+            del state['plan']['grill']
+        self.assertIn('GrillMe', str(self.patch()))
+        self.event('Interrupt')
+        with self.assertRaises(ValueError):
+            self.action('plan')
+        self.event('UserPromptSubmit', prompt='恢复任务')
+        with self.assertRaisesRegex(ValueError, 'GrillMe'):
+            self.action('plan')
+        self.grill(self.grill_read())
+        self.action('plan')
+        self.assertNotIn('approved', self.state())
+
+    def test_grill_concurrent_guide_reads_are_session_local(self):
+        from concurrent.futures import ThreadPoolExecutor
+        path = Path(g.__file__).resolve().parents[1] / g.grillme.GUIDE
+        def read(session):
+            self.event('SessionStart', source='startup', session_id=session)
+            self.event('UserPromptSubmit', prompt='Implement a feature', session_id=session)
+            store = g.Store(self.states, session)
+            def post(output):
+                self.event('PostToolUse', session_id=session, tool_name='exec_command',
+                           tool_input={'cmd': 'cat ' + str(path)}, tool_response=output)
+            post(path.read_text()[:100])
+            post({'output': path.read_text(), 'exit_code': 1})
+            self.assertNotIn('grill', store.read())
+            post({'output': path.read_text()})
+            return store.read()['grill']['task']
+        with ThreadPoolExecutor(2) as pool:
+            self.assertEqual(len(set(pool.map(read, ['one', 'two']))), 2)
+        self.assertNotIn('grill', self.state())
+
+    def test_grill_unclassified_writes_and_verified_task(self):
+        def probe():
+            self.event('UserPromptSubmit', prompt='这个也照办')
+            self.assertIn('GrillMe', self.file_denial(self.patch()))
+            def shell(cmd):
+                return self.event('PreToolUse', tool_name='Bash',
+                                  tool_input={'command': cmd, 'workdir': str(self.wt)})
+            self.assertEqual(shell('cat code.py'), {})
+            self.assertIn('GrillMe', self.file_denial(shell('touch code.py')))
+            self.event('UserPromptSubmit', prompt='请把登录接口的超时改成 30 秒并补上单元测试')
+            self.assertEqual(self.state()['phase'], 'planning')
+            self.assertNotIn('grill', self.state())
+            self.assertNotIn('approved', self.state())
+        self.session = 'unclassified'
+        self.event('SessionStart', source='startup')
+        probe()
+        self.prepare()
+        self.action('check')
+        self.review('code')
+        self.assertIn('VERIFIED', str(self.event('Stop')))
+        probe()
+
+    def test_grill_stale(self):
+        self.prepare()
+        self.action('check')
+        self.review('code')
+        (self.wt / '.quality/grill.json').write_text('{}')
+        self.assertIn('deny', str(self.patch()))
+        self.assertNotIn('VERIFIED', str(self.event('Stop')))
+        with self.assertRaises(ValueError):
+            self.action('check')
+        self.event('UserPromptSubmit', prompt='关闭 MCC')
+        self.event('UserPromptSubmit', prompt='启动 MCC')
+        self.assertFalse(self.action('status')['grill']['complete'])
+
     def prepare(self, mcp=True):
         (self.wt / '.quality').mkdir(exist_ok=True)
         (self.wt / '.quality/plan.md').write_text('REQ: keep integer value. Check: unit tests. No external effects.')
         (self.wt / '.quality/checks.json').write_text(json.dumps([[sys.executable, '-m', 'unittest', 'discover', '-s', 'tests', '-v']]))
-        self.action('plan'); self.action('bind')
+        self.action('bind')
+        self.grill(self.grill_read())
+        self.action('plan')
         h = self.state()['plan']['hash']
         self.event('UserPromptSubmit', prompt='approve plan ' + h)
         skill = Path(g.__file__).resolve().parents[1] / 'skills/codex-workflow/SKILL.md'
@@ -794,9 +1038,10 @@ class GuardTests(unittest.TestCase):
         archive, = (self.states / 'review-archive').glob(store.key + '-*.json')
         self.assertEqual(json.loads(archive.read_text())['reviews'], previous['reviews'])
 
+        self.grill(self.grill_read())
         self.action('plan')
         current_hash = self.state()['plan']['hash']
-        self.assertEqual(current_hash, previous['plan']['hash'])
+        self.assertNotEqual(current_hash, previous['plan']['hash'])
         self.assertIn('direct user approval', ';'.join(self.action('status')['missing']))
         self.event('UserPromptSubmit', prompt='approve plan ' + current_hash)
         self.event('SubagentStop', **late_receipt)
@@ -1110,12 +1355,12 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(self.state()['test']['status'], 'error')
         self.assertIn('manifest changed', self.stop_without_recovery())
 
-    def test_legacy_check_manifest_preserves_plan_hash_and_valid_evidence(self):
+    def test_legacy_check_manifest_with_grill_digest_and_valid_evidence(self):
         self.prepare()
         plan = self.state()['plan']
         plan_body = Path(plan['file']).read_text()
         checks = json.loads(Path(plan['checks_file']).read_text())
-        old_format_bytes = json.dumps({'checks': checks, 'text': plan_body},
+        old_format_bytes = json.dumps({'checks': checks, 'text': plan_body, 'grill': plan['grill']},
                                       sort_keys=True, ensure_ascii=False).encode('utf-8')
         self.assertEqual(plan['hash'], hashlib.sha256(old_format_bytes).hexdigest())
 
@@ -1570,7 +1815,7 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(state['reviews'], [])
         self.assertEqual(state['agents'], {})
         self.assertEqual(state['attempts'], 0)
-        for key in ('worktree', 'plan', 'approved', 'approval_basis', 'test', 'review_request', 'mcp', 'skill_read'):
+        for key in ('worktree', 'plan', 'approved', 'approval_basis', 'test', 'review_request', 'mcp', 'skill_read', 'grill'):
             self.assertNotIn(key, state)
         self.event('UserPromptSubmit', prompt='approve plan ' + plan_hash, cwd=str(self.wt))
         self.assertNotIn('approved', self.state())

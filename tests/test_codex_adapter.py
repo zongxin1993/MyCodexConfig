@@ -34,6 +34,12 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(result['status'], 'INSTALLED')
             self.assertIn('existing-model', (home / '.codex/config.toml').read_text())
             self.assertIn('Existing user rules', (home / '.codex/AGENTS.md').read_text())
+            guide = Path('skills/codex-workflow/references/grillme.md')
+            self.assertEqual((Path(result['release']) / guide).read_bytes(), (ROOT / guide).read_bytes())
+            for file in ('AGENTS.md', 'skills/codex-workflow/SKILL.md', 'skills/codex-quality-planning/SKILL.md'):
+                text = (home / '.codex' / file).read_text()
+                self.assertIn('GrillMe', text)
+                self.assertNotIn('one focused question at a time', text)
             for file in ('AGENTS.md', 'skills/codex-workflow/SKILL.md'):
                 for command in ('关闭 MCC', '启动 MCC', 'MCC 状态'):
                     self.assertIn(command, (home / '.codex' / file).read_text())
@@ -44,6 +50,23 @@ class InstallerTests(unittest.TestCase):
             for p, value in old.items(): self.assertEqual(p.read_bytes(), value)
             self.assertEqual(oc.read_text(), '{"unchanged":true}')
             self.assertFalse((home / '.config/mycodexconfig/settings.json').exists())
+
+    def test_installed_grillme_without_external_skills(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = self.home(td)
+            release = Path(install.install(home)['release'])
+            ref = release / 'skills/codex-workflow/references/grillme.md'
+            subprocess.run(['git', 'init', '-q', str(home)], check=True)
+            def invoke(action, **event):
+                argv = [sys.executable, '-I', '-B', str(release / 'workflow/guard.py'), action,
+                        '--state-dir', str(home / 'state'), '--session', 'installed-test']
+                return json.loads(subprocess.check_output(argv, cwd=home, text=True,
+                    input=json.dumps(dict(event, session_id='installed-test', cwd=str(home)))))
+            invoke('hook', hook_event_name='SessionStart', source='startup')
+            invoke('hook', hook_event_name='UserPromptSubmit', prompt='Implement a feature')
+            invoke('hook', hook_event_name='PostToolUse', tool_name='exec_command',
+                   tool_input={'cmd': 'cat ' + str(ref)}, tool_response={'output': ref.read_text()})
+            self.assertTrue(invoke('status')['grill']['task'])
 
     def test_native_multiline_values_preserved(self):
         with tempfile.TemporaryDirectory() as td:

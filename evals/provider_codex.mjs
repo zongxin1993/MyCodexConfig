@@ -15,15 +15,19 @@ function codexHome(variant) {
   const model = process.env.EVAL_MODEL || "qwen3.8-flash-next";
   const base = process.env.EVAL_BASE_URL || "http://127.0.0.1:4000/v1";
   const config = [
-    `model = "${model}"`,
+    `model = ${JSON.stringify(model)}`,
     `model_provider = "evalbridge"`,
     `model_context_window = 131072`,
     `approval_policy = "never"`,
     `sandbox_mode = "workspace-write"`,
     "",
+    "[sandbox_workspace_write]",
+    "exclude_slash_tmp = true",
+    "exclude_tmpdir_env_var = true",
+    "",
     `[model_providers.evalbridge]`,
     `name = "evalbridge"`,
-    `base_url = "${base}"`,
+    `base_url = ${JSON.stringify(base)}`,
     `env_key = "EVAL_BRIDGE_KEY"`,
     `wire_api = "responses"`,
     "",
@@ -58,23 +62,34 @@ export class CodexAgentProvider {
         { encoding: "utf8" }
       );
     } else {
+      if (task === "plan-speckit") {
+        const bridge = "scripts/speckit_bridge.py";
+        fs.mkdirSync(path.join(work, "scripts"), { recursive: true });
+        fs.copyFileSync(path.join(REPO, bridge), path.join(work, bridge));
+      }
       const home = codexHome(variant);
+      const env = { ...process.env, CODEX_HOME: home, PWD: work };
+      delete env.MCC_REPO;
       try {
         finalMessage = execFileSync(
           process.env.EVAL_CODEX_BIN || "codex",
-          ["exec", "--skip-git-repo-check", "--sandbox", "danger-full-access", prompt],
+          ["exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "--", prompt],
           {
             cwd: work,
-            env: { ...process.env, CODEX_HOME: home, MCC_REPO: REPO },
+            env,
             encoding: "utf8",
             timeout: Number(process.env.EVAL_TASK_TIMEOUT_MS || 600000),
             maxBuffer: 32 * 1024 * 1024,
           }
         );
       } catch (error) {
-        finalMessage = String(error.stdout || "") + "\n" + String(error.stderr || "");
+        return {
+          error: "Codex execution failed: " + (error.code || error.signal || error.status || "unknown"),
+          metadata: { task, variant },
+        };
+      } finally {
+        fs.rmSync(home, { recursive: true, force: true });
       }
-      fs.rmSync(home, { recursive: true, force: true });
     }
     elapsedMs = Date.now() - started;
     return {

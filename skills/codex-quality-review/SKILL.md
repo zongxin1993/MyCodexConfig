@@ -4,6 +4,8 @@ description: "Independently review Codex plans, code structure, test validity an
 ---
 Managed-By: MyCodexConfig
 
+During MCC plan review read the actual GrillMe record and compare decisions with the request, user answers and repository evidence. Block omitted material questions, unjustified clear cases and unsupported claims. A receipt alone cannot establish semantic completeness.
+
 # Independent review and repair gate
 
 Read repository rules, approved requirements/plan, current diff/source and actual verification logs. Establish exact base and current source before verdict. Use native reads/search for code; quality_resource intentionally cannot read arbitrary source. Reviewer runs read-only and must not change source or write acceptance on behalf of another reviewer.

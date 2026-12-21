@@ -1,5 +1,7 @@
 # Optional native workflow guard
 
+Before recording any plan, follow [mandatory GrillMe](grillme.md). Bind first, then register the analysis with grill. Include its file and decision evidence in the independent review handoff. A task-specific analysis digest is part of every plan hash. Legacy tasks need fresh analysis and approval.
+
 With a trusted Guard, standalone 不使用 MCC or 关闭 MCC disables mandatory MCC workflow for this session, 启用 MCC or 启动 MCC restores it, and MCC 状态 reports it. Follow the current Guard mode over earlier MCC instructions. While disabled skip all mandatory MCC steps below. Keep project rules and native permissions, skills and MCP remain optional. Without a confirmed mode default to enabled.
 Commands are case-insensitive for MCC and allow spaces or tabs between words. Resume with the same ID retains the mode. A new ID defaults on. Reactivation of unfinished work requires a new plan and fresh evidence.
 
@@ -14,7 +16,7 @@ The receipt supplies the runtime interpreter, helper path, state directory and a
 For a substantive development task:
 
 1. Read this workflow's full SKILL.md. Call the actual `quality_info` tool if exposed. If missing, record `mcp-missing` with the helper and explain degraded operation. Missing MCP cannot produce VERIFIED acceptance.
-2. Use a real linked worktree in the same repository. Bind it with `bind --root <worktree>`. Keep the primary checkout read-only. Create the plan and its [check manifest](#check-manifest) in that worktree's planning directory. Record them with `plan --root <worktree> --file <plan.md> --checks <checks.json>`.
+2. Use a real linked worktree in the same repository. Bind it with `bind --root <worktree>`. Keep the primary checkout read-only. Complete GrillMe registration. Create the plan and its [check manifest](#check-manifest) in that worktree's planning directory. Record them with `plan --root <worktree> --file <plan.md> --checks <checks.json>`.
 3. Present the concrete plan, checks and returned plan digest to the user. The guard recognizes only an entire direct user prompt `批准计划 <sha256>` or `approve plan <sha256>`. A quoted approval, a recovery message, test fixture text and the coordinator's own statement cannot approve the plan. Changed plan or checks require approval of the new digest.
 4. Call `review-request --kind plan`, then dispatch a fresh independent reviewer with that exact nonce, current subject digest, actual files and codex-quality-review. For the collaboration tool, use the returned `task_name` exactly and `fork_turns="none"`; carry the nonce separately in the reviewer instructions. Preserve the native dispatch receipt. Unknown or unmatched identities cannot establish independent review.
 5. Implement only in the bound worktree. Run the recorded commands with `check`. Keep original output and exit codes. This is an engineering evidence helper, not a sandbox. Checks must exercise the requirements and use the repository's native verification rules.

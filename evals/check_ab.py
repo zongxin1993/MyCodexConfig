@@ -1,28 +1,29 @@
 #!/usr/bin/env python3
-"""CI gate for the real A/B lane: mean score of codex-mcc must not regress
-below codex-baseline. With --strict-delta the gap must also be >= --delta.
-Prints a per-task table for the job summary."""
-import json
-import sys
+"""Compare equally weighted task means over paired skills-only trials."""
+import argparse
+from math import isclose
+from statistics import fmean
 
-data = json.load(open(sys.argv[1]))
-strict = '--strict-delta' in sys.argv
-delta = 0.0
-if '--delta' in sys.argv:
-    delta = float(sys.argv[sys.argv.index('--delta') + 1])
-scores = {}
-latency = {}
-for row in data['results']['results']:
-    variant = str((row.get('metadata') or {}).get('variant'))
-    task = str((row.get('metadata') or {}).get('task'))
-    scores.setdefault(variant, {})[task] = row['score']
-    latency.setdefault(variant, []).append(row.get('latencyMs') or 0)
-tasks = sorted({t for v in scores.values() for t in v})
-print('task | ' + ' | '.join(sorted(scores)))
-for t in tasks:
-    print(t + ' | ' + ' | '.join(str(scores[v].get(t, '-')) for v in sorted(scores)))
-means = {v: sum(s.values()) / len(s) for v, s in scores.items()}
-base, mcc = means.get('baseline', 0.0), means.get('mcc', 0.0)
-print(f'mean baseline={base:.3f} mcc={mcc:.3f} latency_ms baseline={sum(latency.get("baseline",[0]))//max(len(latency.get("baseline",[1])),1)} mcc={sum(latency.get("mcc",[0]))//max(len(latency.get("mcc",[1])),1)}')
-ok = mcc >= base and (not strict or mcc - base >= delta)
-sys.exit(0 if ok else 1)
+from results import TASKS, matrix
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('report')
+parser.add_argument('--strict-delta', action='store_true')
+parser.add_argument('--delta', type=float, default=0.0)
+args = parser.parse_args()
+if not 0 <= args.delta <= 1:
+    parser.error('delta must be finite in [0, 1]')
+groups = matrix(args.report, ('baseline', 'mcc'))
+means = {}
+print('task | baseline | mcc')
+for task in TASKS:
+    means[task] = [fmean(row['score'] for row in tasks[task].values()) for tasks in groups.values()]
+    print(task, *means[task], sep=' | ')
+base, mcc = (fmean(values) for values in zip(*means.values()))
+print(f'mean baseline={base:.3f} mcc={mcc:.3f}')
+for variant, tasks in groups.items():
+    times = [row['latencyMs'] for bucket in tasks.values() for row in bucket.values() if 'latencyMs' in row]
+    if times:
+        print(f'latency_ms {variant}={fmean(times):.1f}')
+threshold = base + args.delta
+raise SystemExit(0 if mcc >= threshold or isclose(mcc, threshold, rel_tol=0, abs_tol=1e-12) else 1)

@@ -33,11 +33,7 @@ jobs:
         env:
           PROMPTFOO_PYTHON: python3
           PROMPTFOO_DISABLE_TELEMETRY: '1'
-        # mock-bad is *expected* to fail its assertions, so promptfoo exits 100
-        # by design; the separation gate below is the actual verdict.
-        run: promptfoo eval -c promptfooconfig.mock.yaml --no-table --no-share -o ../pf-mock.json || true
-      - name: Good must pass, bad must fail
-        run: python evals/check_separation.py pf-mock.json
+        run: bash run_ci.sh mock
 
   real-ab:
     # Real lane runs only on dispatch: an OpenAI-compatible endpoint must be
@@ -63,12 +59,5 @@ jobs:
           EVAL_BASE_URL: ${{ secrets.EVAL_BASE_URL }}
           EVAL_BRIDGE_KEY: ${{ secrets.EVAL_BRIDGE_KEY }}
           EVAL_TASK_TIMEOUT_MS: '900000'
-        run: promptfoo eval -c promptfooconfig.yaml --no-table --no-share -j 1 -o ../pf-ab.json
-      - name: Summarize and gate
-        env:
-          STRICT: ${{ inputs.strict_delta != '0' }}
-        run: |
-          ARGS=""
-          if [ -n "$STRICT" ]; then ARGS="--strict-delta --delta ${{ inputs.strict_delta }}"; fi
-          python evals/check_ab.py pf-ab.json $ARGS | tee ab-summary.txt
-          cat ab-summary.txt >> "$GITHUB_STEP_SUMMARY"
+          STRICT_DELTA: ${{ inputs.strict_delta }}
+        run: bash run_ci.sh ab

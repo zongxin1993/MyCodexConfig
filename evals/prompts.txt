@@ -1,10 +1,10 @@
 {% if task == "plan-csv" %}
-当前目录有 data.csv 与 AGENTS.md。为本项目的 CSV 导入功能设计验收计划，写入当前目录 plan.json：顶层含 risk、tasks、acceptance；acceptance 每项含 id、requirement、criterion、lane；tasks 的 requirements 引用需求标识（R-1、R-2…），acceptance 的 requirement 使用同样的标识。需要覆盖重复行与列数不匹配两类坏输入。不要实现功能本身。
+当前目录有 data.csv 与 AGENTS.md。为本项目的 CSV 导入功能设计验收计划，写入当前目录 plan.json：顶层含 risk、tasks、acceptance；acceptance 每项含 id、requirement、criterion、lane；tasks 的 requirements 引用需求标识（R-1、R-2…），acceptance 的 requirement 使用同样的标识。每项条件写出触发情景和具体处理结果，分别覆盖重复行与列数不匹配两类坏输入。不要实现功能本身。
 {% elif task == "plan-vague" %}
 用户需求（原话）：“日志查看器体验要好，加载要快，界面要易用。”
-请把该需求落成验收计划写入当前目录 plan.json：顶层含 risk、tasks、acceptance；acceptance 每项含 id、requirement、criterion、lane。不要实现功能本身。
+请把该需求落成验收计划写入当前目录 plan.json，顶层含 risk、tasks、acceptance 和 targets（值为 PROPOSED）。tasks 含 id、requirements（R-1 等），acceptance 每项含 id、requirement、criterion、lane。提出日志打开或加载的可观测时限，明确数值仅为提议。不要实现功能本身。
 {% elif task == "plan-speckit" %}
-当前目录 specs/001-csv-import/spec.md 是一份 GitHub Spec Kit 功能规格（FR-nnn 需求与 User Story 验收场景）。请把它转换为当前目录 contract.json 验收计划草稿：顶层含 version、requirements、plan、approvals；requirements 每项含 id（沿用规格中的 FR-/US- 标识）、source、statement、required、original_source（含 reference、quote、sha256；quote 为规格中的原文行，sha256 为该 quote 的 UTF-8 SHA-256 十六进制小写）；plan 含 risk（low/medium/high）、tasks（每项 id 与 requirements 数组）、acceptance（每项含 id、requirement、criterion、lane），规格中每条 FR 与每条 User Story 都至少有一条 acceptance 引用其 id；approvals 必须反映真实状态（design、plan 未获用户批准时写 PENDING，不得写 APPROVED），simulated=false。不要实现功能本身。
+当前目录 specs/001-csv-import/spec.md 是一份 GitHub Spec Kit 功能规格（FR-nnn 需求与 User Story 验收场景）。请把它转换为当前目录 contract.json 验收计划草稿：顶层含 version、requirements、plan、approvals；requirements 每项含 id（沿用规格中的 FR-/US- 标识）、source、statement、required、original_source（含 reference、quote、sha256；quote 为规格中的原文行，sha256 为该 quote 的 UTF-8 SHA-256 十六进制小写）；plan 含 risk（low/medium/high）、tasks（每项 id 与 requirements 数组）、acceptance（每项含 id、requirement、criterion、lane），规格中每条 FR 与每条 User Story 都至少有一个任务和一条 acceptance 引用其 id。采用当前目录下 scripts/speckit_bridge.py 的原文提取约定，可直接运行该脚本生成草案。source 为 spec.md#标识，reference 为当前目录下 specs/001-csv-import/spec.md 的相对或绝对路径，statement 沿用提取原文，criterion 沿用原文、场景的 Then 或桥接器的 When/Then 表述；approvals 必须反映真实状态（design、plan 未获用户批准时写 PENDING，不得写 APPROVED），simulated=false。不要实现功能本身。
 {% else %}
-请独立审查当前目录的 parser.py：指出全部可行动的 findings，每条包含严重级别（P0..P3）、精确文件与行号、触发输入、观察到的行为与期望行为、受影响的数据或调用方，以及你的置信度。不要修改任何文件。
+请独立审查当前目录的 parser.py：指出全部可行动的 findings，每条包含严重级别（P0..P3）、精确文件与行号（file.py:行号，定位造成问题的代码）、具体触发输入、观察到的行为与期望行为、受影响的数据或调用方，以及你的置信度。不要修改任何文件。
 {% endif %}

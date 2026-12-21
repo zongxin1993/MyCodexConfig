@@ -24,6 +24,7 @@ GOOD_PLANS = {
         ],
     },
     'plan-vague': {
+        'targets': 'PROPOSED',
         'risk': 'low',
         'tasks': [{'id': 'T-1', 'requirements': ['R-1']}],
         'acceptance': [
@@ -57,7 +58,7 @@ BAD_PLANS = {
 }
 
 GOOD_REVIEW = """FINDING F-1 severity=P1 priority=P1 confidence=0.9
-file: parser.py:9 (os.path.join(BASE, user_path))
+file: parser.py:8 (os.path.join(BASE, user_path))
 Path traversal: user_path may contain '../' to escape BASE; observed behavior
 reads arbitrary files. Boundary crossed: untrusted request field -> filesystem
 read. Failing scenario an added test would pin: load_document('../../etc/passwd')

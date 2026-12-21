@@ -18,7 +18,7 @@ import time
 
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from workflow import ocr_review
+from workflow import grillme, ocr_review
 from workflow.shellreads import commands, sed_print
 from workflow.snapshot import snapshot
 
@@ -45,7 +45,8 @@ DEV = re.compile(
     rf'(?=[a-z0-9-]*(?-i:[a-z]))(?:[a-z0-9]+-)*{ADD_TARGET}(?:-[a-z0-9]+)*'
     r')'
     r')(?![a-z0-9_-])'
-    r'|实现|开发|修复|重构|增加.*(?:功能|测试)|按.*方案.*实施',
+    r'|实现|开发|修复|重构|修改|改成|改为|调整|新增|(?:增加|添加|补上).*(?:功能|测试)|按.*方案.*实施'
+    r'|^(?:please\s+)?(?:modify|edit|change|update)\s+',
     re.I,
 )
 READONLY = re.compile(r'^(?:只读|先只|评估|调研|解释|翻译|translate|explain|read.only|review only)', re.I)
@@ -250,7 +251,7 @@ def parse_checks(manifest):
 
 def current_checks(state):
     plan = state.get('plan')
-    if not plan:
+    if not plan or not plan.get('grill') or grillme.current(state, load) != plan['grill']:
         return None
     try:
         manifest = load(plan['checks_file'])
@@ -270,7 +271,7 @@ def plan_text(path):
 
 
 def plan_digest(plan, checks):
-    return digest({'text': plan_text(plan['file']), 'checks': checks})
+    return digest({'text': plan_text(plan['file']), 'checks': checks, 'grill': plan['grill']})
 
 
 def source_id(state):
@@ -305,6 +306,14 @@ def open_findings(reviews, kind):
 
 def pending(state):
     reasons = []
+    if not grillme.current(state, load):
+        info = state.get('grill', {})
+        if info and info.get('version') != grillme.VERSION:
+            reasons.append(grillme.UPGRADE)
+        elif info.get('open'):
+            reasons.append('GrillMe: ask remaining questions ' + ', '.join(info['open']))
+        else:
+            reasons.append('GrillMe: read references/grillme.md, resolve pending rounds and record with guard grill')
     if not state.get('skill_read'): reasons.append('read codex-workflow SKILL.md completely')
     if not state.get('plan'): reasons.append('record requirements, plan and check commands with guard plan')
     elif not plan_current(state): reasons.append('plan/check manifest changed; re-record and obtain approval')
@@ -437,7 +446,8 @@ def base_context(state, directory):
     helper = Path(__file__).resolve()
     skill = shlex.quote(str(helper.parents[1] / WORKFLOW_SKILL))
     return ('[MyCodexConfig guard] Read the complete codex-workflow skill at ' + skill + ' before substantive development. '
-            'Use guard.py plan/bind/check/status helpers in the installed release; record actual session ID from this hook. '
+            'Mandatory GrillMe before planning: cat ' + shlex.quote(str(helper.parents[1] / grillme.GUIDE)) +
+            ' then use guard.py bind/grill/status/plan/check in the installed release; record actual session ID from this hook. '
             'Do not invent approvals, native MCP calls, test results or independent review. '
             'Primary source is read-only. Missing evidence forbids acceptance. '
             'If paused or waiting for user approval, stop and state the missing decision. '
@@ -461,6 +471,23 @@ def guard_python(executable):
     return resolved is not None and Path(resolved).resolve() == Path(sys.executable).resolve()
 
 
+def git_query(args):
+    if args == ['branch', '--show-current']:
+        return True
+    if args[:1] == ['grep']:
+        terms = args[1:]
+        while terms and terms[0] in ('-n', '-F', '-i', '-l', '--line-number', '--fixed-strings'):
+            terms = terms[1:]
+        return bool(terms and all(re.fullmatch(r'[\w./][\w./ :+-]*', term) for term in terms))
+    if args[:1] == ['ls-remote']:
+        refs = args[1:]
+        while refs and refs[0] in ('--symref', '--refs', '--heads', '--tags', '--exit-code'):
+            refs = refs[1:]
+        return bool(refs and re.fullmatch(r'[\w][\w.-]*', refs[0])
+                    and all(re.fullmatch(r'HEAD|refs/[\w./-]+', ref) for ref in refs[1:]))
+    return False
+
+
 def read_only_command(command, *, allow_workflow_setup=True):
     # A conservative convenience classifier, not arbitrary shell semantic analysis.
     segments = commands(command)
@@ -480,6 +507,7 @@ def read_only_command(command, *, allow_workflow_setup=True):
                 return False
             if args and args[0] in ('status', 'diff', 'log', 'show', 'rev-parse', 'rev-list', 'ls-files', 'ls-tree'): continue
             if args in (['remote', '-v'], ['remote', '--verbose']): continue
+            if git_query(args): continue
             if args[:2] == ['worktree', 'list']: continue
             if (allow_workflow_setup and args[:2] == ['worktree', 'add']
                     and not any(x.startswith('--') and x not in ('--detach',) for x in args[2:])):
@@ -487,7 +515,7 @@ def read_only_command(command, *, allow_workflow_setup=True):
         # Own helper performs its own validation; do not bless arbitrary Python.
         if (allow_workflow_setup and cmd.startswith('python') and len(part) >= 3
                 and Path(part[1]).resolve() == Path(__file__).resolve()):
-            if any(x in part[2:] for x in ('status', 'plan', 'bind', 'check', 'mcp-missing', 'review-request')): continue
+            if any(x in part[2:] for x in ('status', 'plan', 'grill', 'bind', 'check', 'mcp-missing', 'review-request')): continue
         return False
     return True
 
@@ -785,8 +813,11 @@ def observe_tool(state, event, directory):
     if len(text) > MAX_BYTES: text = text[:MAX_BYTES]
     if name == MCP_TOOL:
         state['mcp'] = 'native' if quality_info_ok(response) else 'unverified'
-    command = event.get('tool_input', {}).get('command', event.get('tool_input', {}).get('cmd', ''))
+    command = shell_command(event.get('tool_input', {}))
     release = Path(__file__).resolve().parents[1]
+    failed = isinstance(response, dict) and (response.get('isError') or response.get('exit_code', 0) != 0)
+    if name in SHELL_TOOLS and isinstance(command, str) and not failed and not event.get('agent_id'):
+        grillme.read_guide(state, release, command, text)
     relative = WORKFLOW_SKILL
     skill = release / relative
     allowed = [skill, Path.home() / '.codex' / relative]
@@ -913,6 +944,7 @@ MCC_COMMAND = re.compile(r'(?:(关闭|不使用|启动|启用)[ \t]*mcc|mcc[ \t]
 
 def reset_task(state, store):
     store.archive_reviews(state['reviews'])
+    state.pop('grill', None)
     reset_recovery(state)
     for key in ('plan', 'approved', 'approval_basis', 'test', 'review_request', 'review_identity_unavailable'):
         state.pop(key, None)
@@ -987,6 +1019,8 @@ def hook(event, directory):
                 state['phase'] = 'planning'
             if resume:
                 reset_recovery(state)
+            if grillme.answer(state, event):
+                return context(name, 'GrillMe answer recorded. Use status for the receipt and update the round.')
             intent = development_text(prompt)
             development = DEV.search(intent) and not READONLY.search(intent)
             if NEW_TASK.match(prompt) or (development and state['phase'] == 'verified'):
@@ -1005,6 +1039,18 @@ def hook(event, directory):
             if tool in FILE_WRITE_TOOLS or (tool in SHELL_TOOLS and not read_only_command(
                     shell_command(event.get('tool_input')), allow_workflow_setup=False)):
                 return deny('Handoff inherited a paused task; wait for direct user resume before writing')
+        # Unknown intent must not confer write authority or reuse a finished task.
+        if (name == 'PreToolUse' and not state.get('paused')
+                and (not state['active'] or state['phase'] == 'verified')):
+            tool = event.get('tool_name')
+            command = shell_command(event.get('tool_input'))
+            if tool in FILE_WRITE_TOOLS or (tool in SHELL_TOOLS and not read_only_command(command)):
+                # Publication of a verified change still goes through normal worktree checks.
+                parts = commands(command) if tool in SHELL_TOOLS else None
+                if not (state['phase'] == 'verified' and parts and all(
+                        p[:1] == ['git'] and len(p) > 1 and p[1] in ('add', 'commit', 'push', 'fetch')
+                        for p in parts)):
+                    return deny('GrillMe: start development with 新任务：<request> or New task: <request> before writing')
         if not state['active'] or state.get('paused'): return {}
         if name == 'PreToolUse':
             tool = event.get('tool_name', '')
@@ -1055,7 +1101,8 @@ def hook(event, directory):
                 in_worktree = file_root is not None if file_write else identity(effective)['root'] == state['worktree']
                 if not in_worktree:
                     return deny('Primary source is read-only; use bound worktree')
-                state['phase'] = 'implementation'
+                if state['phase'] != 'verified':
+                    state['phase'] = 'implementation'
             return {}
         if name == 'PostToolUse':
             if event.get('tool_name') in SPAWN_TOOLS:
@@ -1113,7 +1160,21 @@ def cli(args):
     with store.locked() as state:
         if not state.get('mcc_enabled', True) or not state['active'] or state.get('paused'):
             raise ValueError('No active, unpaused development task from a user prompt')
-        if args.action == 'plan':
+        if args.action == 'grill':
+            root = valid_root(state, args.root)['root']
+            path = safe(Path(root) / args.file).resolve()
+            if (root != state.get('worktree') or not planning_paths([path], root)
+                    or not inside_file_worktree(Path(root), path)):
+                raise ValueError('GrillMe: use the bound worktree planning directory')
+            grillme.register(state, path, load(path))
+            if state.get('plan') and not plan_current(state):
+                for key in ('approved', 'test', 'review_request', 'plan'):
+                    state.pop(key, None)
+                state['phase'] = 'planning'
+        elif args.action == 'plan':
+            evidence = grillme.current(state, load)
+            if not evidence:
+                raise ValueError('GrillMe: complete analysis and register with guard grill before planning')
             root = valid_root(state, args.root)['root']
             file = safe(Path(root) / args.file); checks_file = safe(Path(root) / args.checks)
             for path in (file, checks_file):
@@ -1121,9 +1182,9 @@ def cli(args):
             text = plan_text(file); manifest = load(checks_file)
             if not text.strip() or len(text) > 100000: raise ValueError('Empty/oversized plan')
             parse_checks(manifest)
-            value = digest({'text': text, 'checks': manifest})
+            value = digest({'text': text, 'checks': manifest, 'grill': evidence})
             old = state.get('plan', {}).get('hash')
-            state['plan'] = {'file': str(file), 'checks_file': str(checks_file), 'hash': value}
+            state['plan'] = {'file': str(file), 'checks_file': str(checks_file), 'hash': value, 'grill': evidence}
             if value != old:
                 state.pop('approved', None); state.pop('test', None)
             state['phase'] = 'planning'
@@ -1146,6 +1207,7 @@ def request_review(store, kind):
         sid = source_id(state) if kind == 'code' else None
         nonce = secrets.token_hex(16)
         request = {'request': nonce, 'task_name': 'mycodex_review_' + nonce, 'kind': kind,
+                   'grill_file': state['grill']['file'], 'grill_digest': state['plan']['grill'],
                    'plan': state['plan']['hash'], 'source': sid, 'worktree': state.get('worktree'),
                    'run': state.get('test', {}).get('run'), 'openers': finding_openers(state['reviews'], kind)}
         state['review_request'] = request
@@ -1193,6 +1255,7 @@ def request_review(store, kind):
 def status(state, store):
     sid = current_source(state)
     return {'phase': state['phase'], 'mcc_enabled': state.get('mcc_enabled', True),
+            'grill': {**state.get('grill', {}), 'complete': bool(grillme.current(state, load))},
             'plan_hash': state.get('plan', {}).get('hash'),
             'source': sid, 'missing': completion_reasons(state, store, sid), 'test': state.get('test'),
             'review_request': state.get('review_request'), 'native_mcp': state.get('mcp') == 'native',
@@ -1277,7 +1340,7 @@ def run_checks(store):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action', choices=['hook', 'plan', 'bind', 'check', 'status', 'mcp-missing', 'review-request'])
+    p.add_argument('action', choices=['hook', 'grill', 'plan', 'bind', 'check', 'status', 'mcp-missing', 'review-request'])
     p.add_argument('--state-dir', required=True); p.add_argument('--session')
     p.add_argument('--kind', choices=['plan', 'code']); p.add_argument('--root'); p.add_argument('--file'); p.add_argument('--checks')
     args = p.parse_args()
