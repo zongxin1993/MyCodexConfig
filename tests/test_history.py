@@ -25,7 +25,7 @@ class HistoryTests(unittest.TestCase):
             with self.subTest(task=task):
                 files = {name: (history.ROOT / name).read_bytes() for name in history.paths(task)}
                 if task == 'guard':
-                    for name in ('workflow/ocr_review.py', 'workflow/grillme.py'):
+                    for name in ('workflow/ocr_review.py', 'workflow/grillme.py', 'workflow/delivery.py'):
                         files[name] = (history.ROOT / name).read_bytes()
                 evidence = history.measure(task, files, external=False)
                 self.assertEqual(evidence['status'], 'PASS', evidence)

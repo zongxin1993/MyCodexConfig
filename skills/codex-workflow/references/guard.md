@@ -75,3 +75,15 @@ The Desktop host controls filesystem access. Confirm actual write access with th
 The plan digest covers the parsed manifest and plan text before defaults are applied. Even a timeout-only change requires approval of the new digest and a new independent plan review. Run the newly approved checks before requesting independent code review.
 
 When a check times out, the guard keeps any captured output, records `timed_out` as `true` with exit code `124`, and stops before later checks. A command that exits `124` on its own is recorded as a nonzero exit.
+
+## Delivery after VERIFIED
+
+Keep the verified task and its evidence for delivery alone. An explicit new task or a request to edit then publish still requires fresh GrillMe. Never infer permission from verification, a quotation, a question, a delegated prompt or an earlier turn. Use a direct instruction per operation. Clarify missing targets and respect project rules. Never switch to the primary checkout to complete a merge.
+
+* With `提交已验收的代码` or `commit the verified changes`, stage explicit reviewed paths with `git add -- path`, inspect the staged diff and use `git commit -m "message"`. Confirm the resulting tree. Unreviewed paths, partial tracked changes and deletions without separate evidence cannot be delivered.
+* With `将本次修复提交 <sha> 合并到本地 master` or `merge <sha> into main`, use `git merge --ff-only <full-sha>` only if that branch is already checked out in this session's native worktree. The incoming tree must match reviewed content.
+* With `提交到远端主线` or `push to origin/main`, verify the target and use `git push origin HEAD:refs/heads/main` (substitute the actual authorized branch). Mainline requires a known origin/HEAD. Explicit main or master requires its tracking ref. Guard checks the live remote before the command. Read the remote ref back afterwards. Do not force, create branches or send extra tags.
+
+Use one command at a time. Only a single reviewed fast-forward step is covered. Stop and explain missing evidence, stale refs, conflicting settings or unsupported requests. Do not reset the task to work around a delivery denial. Local Git settings, hooks and changes concurrent with execution require separate scrutiny. Guard preflight cannot make the subsequent command atomic.
+
+A combined delivery request preserves acceptance but requires clarification of one operation at a time. “提交到 master” does not authorize a remote push. Keep the checkout and existing staged work unchanged. Include all reviewed source files, including new modules. The checkout's Git pointer and untracked Markdown or JSON plans under docs/superpowers/plans may stay local. A verified record without a recorded Git baseline retains its result but cannot authorize publication.

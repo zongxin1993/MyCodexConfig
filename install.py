@@ -166,7 +166,7 @@ def release_id(files):
 
 def guard_inputs(files):
     # Include local imports, receipt-bound guidance, validation data and review delegate.
-    modules = ('__init__', 'guard', 'grillme', 'shellreads', 'ocr_review', 'snapshot', 'contract', 'schema')
+    modules = ('__init__', 'guard', 'delivery', 'grillme', 'shellreads', 'ocr_review', 'snapshot', 'contract', 'schema')
     paths = {'workflow/' + name + '.py' for name in modules}
     paths.update(('schemas/requirements.schema.json', 'bin/ocr'))
     return {k: v for k, v in files.items() if k in paths or k.startswith('skills/codex-workflow/')}

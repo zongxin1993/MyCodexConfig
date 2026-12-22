@@ -18,7 +18,7 @@ import time
 
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from workflow import grillme, ocr_review
+from workflow import delivery, grillme, ocr_review
 from workflow.shellreads import commands, sed_print
 from workflow.snapshot import snapshot
 
@@ -1177,6 +1177,10 @@ def prompt_intent(prompt):
         return 'develop'
     if READ_ONLY_SCOPE.match(text) or SESSION_ID_QUERY.fullmatch(text):
         return 'read'
+    if delivery.request(prompt):
+        return 'delivery'
+    if delivery.non_action(prompt):
+        return 'read'
     read = False
     for index, part in enumerate(intent_clauses(text)):
         marked = part.endswith(('?', '？'))
@@ -1216,6 +1220,8 @@ def stop(state, store):
         result = 'BLOCKED: ' + '; '.join(reasons) if reasons else 'evidence intact'
         return {'systemMessage': '[MyCodexConfig guard] historical verification only: ' + result}
     if not reasons:
+        if state['phase'] != 'verified':
+            state['verified_head'] = delivery.head(state['worktree'])
         state['phase'] = 'verified'
         reset_recovery(state)
         return {'systemMessage': '[MyCodexConfig guard] VERIFIED: current plan, checks and independent review evidence.'}
@@ -1300,7 +1306,8 @@ def reset_task(state, store):
     state.pop('paused_verified', None)
     state.pop('grill', None)
     reset_recovery(state)
-    for key in ('plan', 'approved', 'approval_basis', 'test', 'review_request', 'review_identity_unavailable'):
+    for key in ('plan', 'approved', 'approval_basis', 'test', 'review_request', 'review_identity_unavailable',
+                'verified_head', 'delivery', 'delivery_only'):
         state.pop(key, None)
     state.update(reviews=[], agents={}, launches={}, review_starts={}, review_stops={},
                  phase='planning', active=True)
@@ -1337,6 +1344,53 @@ def mode_context(state, event, store):
     return context(name, message)
 
 
+def delivery_prompt(state, event, store):
+    state['delivery_only'] = True
+    message = 'Delivery only. Do not restart development. '
+    try:
+        if state['phase'] != 'verified' or historical(state) or not binding_valid(state):
+            raise ValueError('Require current verified work in the bound native worktree')
+        if not state.get('verified_head'):
+            raise ValueError('Missing verified Git baseline. Preserve existing evidence and verify separately.')
+        grant = delivery.bind(state['worktree'], delivery.request(event['prompt']), event.get('turn_id'))
+        state['delivery'] = grant
+        message += 'Check authorization, exact reviewed content and target before delivery.'
+    except ValueError as exc:
+        message += 'Blocked: ' + str(exc)
+    except (OSError, subprocess.SubprocessError):
+        message += 'Blocked: could not confirm Git baseline or origin. Check refs and specify the target.'
+    return context('UserPromptSubmit', message + ' ' + base_context(state, store.directory))
+
+
+def delivery_gate(state, event, store):
+    grant = state.get('delivery')
+    if (not grant or grant['turn'] != event.get('turn_id') or event.get('agent_id')
+            or event.get('is_recovery') or event.get('tool_target_is_remote')):
+        return deny('Delivery requires direct authorization in this turn. For development start 新任务： and complete GrillMe')
+    inp = event.get('tool_input')
+    root = Path(state['worktree'])
+    if (not isinstance(inp, dict) or inp.get('environment_id') is not None
+            or Path(inp.get('workdir', inp.get('cwd', event['cwd']))) != root
+            or Path(inp.get('cwd', root)) != root):
+        return deny('Delivery requires the bound local worktree')
+    try:
+        sid = current_source(state)
+        if not sid or historical(state) or 'native_git_dir' not in state:
+            return deny('Delivery requires a current verified native worktree')
+        reasons = completion_reasons(state, store, sid)
+        if reasons:
+            return deny('Delivery evidence: ' + '; '.join(reasons))
+        source = snapshot(root)
+        if source['id'] != sid:
+            return deny('Delivery source changed during validation')
+        delivery.check(root, source['files'], grant, shell_command(inp), state['verified_head'])
+    except ValueError as exc:
+        return deny('Delivery blocked: ' + str(exc))
+    except (OSError, subprocess.SubprocessError):
+        return deny('Delivery blocked: cannot verify Git objects, worktree or remote')
+    return {}
+
+
 def hook(event, directory):
     name = event.get('hook_event_name')
     session = event.get('session_id')
@@ -1350,6 +1404,9 @@ def hook(event, directory):
     with store.locked() as state:
         # A disabled session can leave Git entirely. Revalidate on activation.
         event_root = valid_root(state, event['cwd']) if state.get('mcc_enabled', True) else None
+        if name in ('SessionStart', 'UserPromptSubmit', 'Interrupt', 'Stop'):
+            state.pop('delivery', None)
+            state.pop('delivery_only', None)
         mode = mode_context(state, event, store)
         if mode is not None:
             return mode
@@ -1375,6 +1432,9 @@ def hook(event, directory):
                 state['phase'] = 'verified' if state.pop('paused_verified', False) else 'planning'
             if resume:
                 reset_recovery(state)
+            if intent == 'delivery':
+                state['turn_readonly'] = True
+                return delivery_prompt(state, event, store)
             if grillme.answer(state, event):
                 return context(name, 'GrillMe answer recorded. Use status for the receipt and update the round.')
             development = intent == 'develop' and not (was_paused and resume)
@@ -1399,19 +1459,19 @@ def hook(event, directory):
                 return deny('Paused task; wait for direct resume or explicit new task before writing')
         # Unknown intent must not confer write authority or reuse a finished task.
         if (name == 'PreToolUse' and not state.get('paused')
-                and (not state['active'] or state['phase'] == 'verified')):
+                and (not state['active'] or state['phase'] == 'verified' or state.get('delivery_only'))):
             tool = event.get('tool_name')
             command = shell_command(event.get('tool_input'))
-            if (state['phase'] == 'idle' and tool in SHELL_TOOLS
+            if ((state['phase'] == 'idle' or state.get('delivery_only')) and tool in SHELL_TOOLS
                     and idle_checkout_probe(event, event_root)):
                 return {}
-            if tool in FILE_WRITE_TOOLS or (tool in SHELL_TOOLS and not read_only_command(command)):
-                # Publication of a verified change still goes through normal worktree checks.
-                parts = commands(command) if tool in SHELL_TOOLS else None
-                if not (state['phase'] == 'verified' and parts and all(
-                        p[:1] == ['git'] and len(p) > 1 and p[1] in ('add', 'commit', 'push', 'fetch')
-                        for p in parts)):
-                    return deny('GrillMe: start development with 新任务：<request> or New task: <request> before writing')
+            if tool in FILE_WRITE_TOOLS or (tool in SHELL_TOOLS and not read_only_command(
+                    command, allow_workflow_setup=not state.get('delivery_only'))):
+                if state['phase'] == 'verified' and tool in SHELL_TOOLS:
+                    return delivery_gate(state, event, store)
+                if state.get('delivery_only'):
+                    return deny('Delivery requires current VERIFIED evidence and a scoped Git command')
+                return deny('GrillMe: start development with 新任务：<request> or New task: <request> before writing')
         if not state['active'] or state.get('paused'): return {}
         if name == 'PreToolUse':
             tool = event.get('tool_name', '')

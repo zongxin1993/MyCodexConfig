@@ -339,6 +339,207 @@ class GuardTests(unittest.TestCase):
                 self.assertEqual(self.event('Stop'), {})
                 self.assertIn('deny', str(self.patch()))
 
+    def delivery_verified(self):
+        self.prepare()
+        self.action('check')
+        self.review('code')
+        self.assertIn('VERIFIED', str(self.event('Stop')))
+        return self.state()
+
+    def delivery_shell(self, cmd, **kw):
+        return self.event('PreToolUse', tool_name='Bash', tool_input={
+            'command': cmd, 'workdir': str(self.wt)}, **kw)
+
+    def test_delivery_intent(self):
+        for prompt in ('提交本次修复，推送到远端主线', '提交到 master', '提交到主线',
+                       '合并本次修复到本地 master，然后推送到远端主线',
+                       '提交并推送到远端主线'):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(g.prompt_intent(prompt), 'delivery')
+                self.assertEqual(g.delivery.request(prompt)['operation'], 'unspecified')
+        for prompt in ('将本次修复提交合并到本地 master', '不要修改，只推送已验收的提交',
+                       '提交到远端主线', '请推送已修复的提交', '请将当前提交推送到远端 master',
+                       '请提交本次修复', '把刚才的修复推送到远端主线', '请把本次修复合并到本地 master',
+                       '把本次修复提交到远端主线', '只推送已修复的提交，不要修改代码',
+                       '请提交并推送本次修复', '提交并推送已验收的修改', '推送本次修复到远端主线',
+                       '提交已验收的修改并推送到远端主线', '把本次修复提交 c1925c2f 推送到远端主线',
+                       'push the verified fix to origin/main', 'commit the verified changes',
+                       '将本次修复提交 c1925c2f 合并到本地 master，先核对主库基线和工作树状态，确认可以快进合并后执行，不推送远端。'):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(g.prompt_intent(prompt), 'delivery')
+        for prompt in ('先修复问题再推送', '新任务：提交到远端主线', 'fix then push',
+                       '提交后修改代码', '推送前修改代码', '修改代码并提交', '推送后修复问题',
+                       '不要修改，只推送已验收的提交，然后修复问题'):
+            self.assertEqual(g.prompt_intent(prompt), 'develop', prompt)
+        for prompt in ('请不要推送修复提交', '请问能否推送修复提交？', '“将本次修复提交到远端主线”',
+                       'do not push the fix to origin/main', '不要提交本次修复'):
+            self.assertEqual(g.prompt_intent(prompt), 'read', prompt)
+
+    def test_delivery_idle_and_historical(self):
+        self.session = 'idle-delivery'
+        self.mark_native(self.wt)
+        self.event('SessionStart', source='startup')
+        self.event('UserPromptSubmit', prompt='推送已修复的提交到远端主线')
+        self.assertEqual(self.state()['phase'], 'idle')
+        self.file_denial(self.delivery_shell('git push origin HEAD:refs/heads/main'))
+        self.event('UserPromptSubmit', prompt='新任务：开发')
+        self.legacy_verified()
+        self.event('UserPromptSubmit', prompt='提交本次修复')
+        self.file_denial(self.delivery_shell('git add -- code.py'))
+        self.assertTrue(self.action('status')['historical'])
+
+    def test_delivery_lifecycle(self):
+        before = self.delivery_verified()
+        self.file_denial(self.delivery_shell('git push origin HEAD:refs/heads/master'))
+        for prompt in ('将本次修复提交合并到本地 master', '不要修改，只推送已验收的提交',
+                       '合并本次修复到本地 master，然后推送到远端主线',
+                       '提交到远端主线', '能否推送修复提交？', '「推送修复提交」', '不要推送修复提交'):
+            self.event('UserPromptSubmit', prompt=prompt)
+            self.file_denial(self.patch())
+            self.event('Stop')
+            for key in ('phase', 'grill', 'plan', 'approved', 'test', 'reviews'):
+                self.assertEqual(self.state()[key], before[key], prompt)
+        self.event('UserPromptSubmit', prompt='先修复问题再推送')
+        self.assertNotIn('approved', self.state())
+        self.assertIn('GrillMe', self.file_denial(self.patch()))
+
+    def test_delivery_cannot_replace_workflow_evidence(self):
+        for verified in (False, True):
+            if verified:
+                self.event('UserPromptSubmit', prompt='新任务：开发')
+                self.delivery_verified()
+            self.event('UserPromptSubmit', prompt='提交代码')
+            before = self.state()
+            for action in ('check', 'plan', 'bind', 'grill', 'review-request', 'mcp-missing', 'status'):
+                with self.subTest(verified=verified, action=action):
+                    cmd = g.shlex.join([sys.executable, str(g.__file__), action, '--state-dir',
+                                        str(self.states), '--session', self.session])
+                    result = self.delivery_shell(cmd)
+                    if action == 'status':
+                        self.assertEqual(result, {})
+                    else:
+                        self.file_denial(result)
+            self.assertEqual(self.state(), before)
+
+    def test_delivery_missing_new_file(self):
+        (self.wt / 'module.py').write_text('VALUE = 2')
+        (self.wt / 'code.py').write_text('from module import VALUE')
+        plans = self.wt / 'docs/superpowers/plans'
+        plans.mkdir(parents=True)
+        (plans / 'local.md').write_text('local plan')
+        self.delivery_verified()
+        self.event('UserPromptSubmit', prompt='提交代码')
+        self.git(self.wt, 'add', '--', 'code.py')
+        self.file_denial(self.delivery_shell('git commit -m incomplete'))
+        self.git(self.wt, 'add', '--', 'module.py')
+        self.assertEqual(self.delivery_shell('git commit -m complete'), {})
+
+    def test_delivery_missing_verified_head(self):
+        self.delivery_verified()
+        with g.Store(self.states, self.session).locked() as state:
+            state.pop('verified_head')
+        self.event('UserPromptSubmit', prompt='提交代码')
+        self.file_denial(self.delivery_shell('git add -- code.py'))
+        self.assertEqual(self.state()['phase'], 'verified')
+
+    def test_delivery_real_commit_and_push(self):
+        remote = self.base / 'origin.git'
+        self.git(self.root, 'init', '--bare', '-b', 'main', str(remote))
+        self.git(self.wt, 'remote', 'add', 'origin', str(remote))
+        self.git(self.wt, 'push', 'origin', 'HEAD:refs/heads/main')
+        self.git(self.wt, 'remote', 'set-head', 'origin', 'main')
+        path = self.wt / 'code.py'
+        path.write_text('VALUE = 2\n')
+        before = self.delivery_verified()
+        self.event('UserPromptSubmit', prompt='提交已验收的代码')
+        commit = 'git commit -m reviewed'
+        self.file_denial(self.delivery_shell('git add -- .quality/plan.md'))
+        self.file_denial(self.delivery_shell('git add -- .'))
+        self.assertEqual(self.delivery_shell('git add -- code.py'), {})
+        path.write_text('VALUE = 3\n')
+        self.git(self.wt, 'add', '--', 'code.py')
+        path.write_text('VALUE = 2\n')
+        self.file_denial(self.delivery_shell(commit))
+        with self.subTest('preserve partial staging'):
+            self.file_denial(self.delivery_shell('git add -- code.py'))
+        self.git(self.wt, 'add', '--', 'code.py')
+        self.git(self.wt, 'switch', '-c', 'different-branch')
+        with self.subTest('same head different branch'):
+            self.file_denial(self.delivery_shell(commit))
+        self.git(self.wt, 'switch', '--detach')
+        self.file_denial(self.delivery_shell(commit, turn_id='other'))
+        self.file_denial(self.delivery_shell(commit, agent_id='delegate'))
+        self.file_denial(self.event('PreToolUse', tool_name='Bash', tool_input={'command': commit}))
+        self.assertEqual(self.delivery_shell(commit), {})
+        self.git(self.wt, *commit.split()[1:])
+        push = 'git push origin HEAD:refs/heads/main'
+        self.file_denial(self.delivery_shell(push))
+        self.event('Stop')
+        self.event('UserPromptSubmit', prompt='提交到远端主线')
+        for bad in (push + ' --force', push.replace('main', 'master'), push + ' && touch code.py',
+                    push.replace('HEAD', '+HEAD'), 'git push', 'git add -- code.py', commit):
+            self.file_denial(self.delivery_shell(bad))
+        self.git(self.wt, 'config', 'push.followTags', 'true')
+        self.file_denial(self.delivery_shell(push))
+        self.git(self.wt, 'config', 'push.followTags', 'false')
+        self.git(self.wt, 'remote', 'set-url', 'origin', str(self.root))
+        self.file_denial(self.delivery_shell(push))
+        self.git(self.wt, 'remote', 'set-url', 'origin', str(remote))
+        self.event('UserPromptSubmit', prompt='推送到远端主线？')
+        self.file_denial(self.delivery_shell(push))
+        self.event('UserPromptSubmit', prompt='推送到远端主线')
+        self.git(self.wt, 'update-ref', 'refs/tags/HEAD', 'HEAD^')
+        with self.subTest('ambiguous source'):
+            self.file_denial(self.delivery_shell(push))
+        self.git(self.wt, 'update-ref', '-d', 'refs/tags/HEAD')
+        self.git(remote, 'branch', 'master', 'main')
+        self.git(remote, 'symbolic-ref', 'HEAD', 'refs/heads/master')
+        self.file_denial(self.delivery_shell(push))
+        self.git(remote, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+        self.assertEqual(self.delivery_shell(push), {})
+        self.git(self.wt, *push.split()[1:])
+        self.assertEqual(self.git(remote, 'rev-parse', 'HEAD'), self.git(self.wt, 'rev-parse', 'HEAD'))
+        self.file_denial(self.delivery_shell(push))
+        self.event('Stop')
+        self.assertEqual(self.state()['phase'], 'verified')
+        self.assertEqual(self.state()['test'], before['test'])
+        self.assertEqual(self.action('status')['missing'], [])
+
+    def test_delivery_real_merge(self):
+        self.git(self.wt, 'switch', '-c', 'main' if self.git(self.root, 'branch', '--show-current').strip() != 'main' else 'master')
+        branch = self.git(self.wt, 'branch', '--show-current').strip()
+        (self.wt / 'code.py').write_text('VALUE = 42\n')
+        self.git(self.wt, 'add', 'code.py')
+        tree = self.git(self.wt, 'write-tree').strip()
+        oid = self.git(self.wt, 'commit-tree', tree, '-p', 'HEAD', '-m', 'verified').strip()
+        self.delivery_verified()
+        cmd = 'git merge --ff-only ' + oid
+        self.event('UserPromptSubmit', prompt=f'将本次修复提交 {oid[:9]} 合并到本地 {branch}，不推送远端')
+        self.file_denial(self.delivery_shell(cmd.replace('--ff-only', '--no-ff')))
+        self.file_denial(self.delivery_shell('git push origin HEAD:refs/heads/' + branch))
+        self.assertEqual(self.delivery_shell(cmd), {})
+        self.git(self.wt, *cmd.split()[1:])
+        self.assertEqual(self.git(self.wt, 'rev-parse', 'HEAD').strip(), oid)
+        self.assertEqual(self.action('status')['missing'], [])
+
+    def test_delivery_evidence_and_pause(self):
+        self.event('UserPromptSubmit', prompt='提交代码')
+        self.file_denial(self.delivery_shell('git add -- code.py'))
+        self.event('UserPromptSubmit', prompt='新任务：修复代码')
+        before = self.delivery_verified()
+        self.event('Interrupt')
+        self.event('UserPromptSubmit', prompt='提交代码')
+        self.assertTrue(self.state()['paused'])
+        self.event('UserPromptSubmit', prompt='继续执行')
+        self.event('UserPromptSubmit', prompt='提交代码')
+        Path(before['test']['logs'][0]['file']).write_text('{}')
+        self.assertIn('integrity', self.file_denial(self.delivery_shell('git add -- code.py')))
+        self.event('Stop')
+        self.assertEqual(self.state()['approved'], before['approved'])
+        self.assertTrue(self.action('status')['missing'])
+        self.event('UserPromptSubmit', prompt='新任务：提交到远端主线')
+        self.assertNotIn('approved', self.state())
+
     def test_only_a_direct_development_request_replaces_verified_work(self):
         self.prepare()
         self.action('check')
