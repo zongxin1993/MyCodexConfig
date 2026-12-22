@@ -1037,7 +1037,7 @@ class GuardTests(unittest.TestCase):
         return json.loads(result.stdout)
 
     def review(self, kind, verdict='PASS', findings=None, closed=None, agent=None, ordering='start-first',
-               native_task_path=False):
+               native_task_path=False, finding_types=None):
         ns = argparse.Namespace(action='review-request', state_dir=str(self.states), session=self.session, kind=kind)
         g.cli(ns)
         req = self.state()['review_request']
@@ -1064,6 +1064,8 @@ class GuardTests(unittest.TestCase):
         subject = req['plan'] if kind == 'plan' else req['source']
         value = {'request': req['request'], 'kind': kind, 'subject': subject, 'verdict': verdict,
                  'findings': findings or [], 'closed': closed or []}
+        if finding_types is not None:
+            value['finding_types'] = finding_types
         stop = dict(child, last_assistant_message=g.REVIEW_PREFIX + json.dumps(value))
         if ordering == 'stop-first': self.event('SubagentStop', **stop)
         posted = self.event('PostToolUse', tool_response=json.dumps(response), **call)
@@ -2009,6 +2011,77 @@ class GuardTests(unittest.TestCase):
         self.assertIn('timeout unconfirmed', message)
         self.assertNotIn('integrity', message)
 
+    def test_recovery_environment_and_untyped_finding(self):
+        self.prepare()
+        output = 'Error response from daemon: network private-name not found'
+        failure = [sys.executable, '-c', f'print({output!r}); raise SystemExit(1)']
+        ok = [sys.executable, '-c', 'pass']
+        self.set_checks(*([ok] * 8 + [failure, ok]))
+        self.action('check')
+        self.review('code', 'BLOCKED', ['W33-CANCEL-JOIN'])
+        state = self.state()
+        old = ['check 9 failed (exit code 1); run approved checks on current source using guard check',
+               'latest independent code review on current source is BLOCKED; a passing review is required',
+               'repair, retest and independently close findings: W33-CANCEL-JOIN']
+        key = g.digest([state['approved'], state['worktree'], state['test']['source'], old])
+        status = '; '.join(self.action('status')['missing'])
+        for message in (status, self.blocked_stop(), self.stop_without_recovery()):
+            self.assertIn('check 9 failed (exit code 1)', message)
+            self.assertIn('Environment blocker', message)
+            self.assertIn('Docker network', message)
+            self.assertIn('Insufficient evidence', message)
+            self.assertIn('Unclassified findings [W33-CANCEL-JOIN]: inspect the independent review', message)
+            self.assertNotIn('private-name', message)
+            self.assertNotIn('repair', message)
+        self.assertEqual(self.state()['recovery_attempted'], [key])
+        (self.wt / 'code.py').write_text('VALUE = 3\n')
+        self.assertNotIn('Docker network', str(self.action('status')['missing']))
+        Path(state['test']['logs'][-1]['file']).write_text('{}')
+        damaged = str(self.action('status')['missing'])
+        self.assertIn('integrity failure', damaged)
+        self.assertNotIn('Docker network', damaged)
+
+    def test_recovery_mixed_finding_types_and_closure(self):
+        self.prepare()
+        self.action('check')
+        types = {'A': 'code', 'B': 'environment', 'C': 'evidence'}
+        self.assertEqual(self.review('code', 'BLOCKED', list(types), finding_types=types), {})
+        message = self.blocked_stop()
+        for label in ('Code defect [A]', 'Environment blocker [B]', 'Insufficient evidence [C]'):
+            self.assertIn(label, message)
+        self.review('code', 'BLOCKED', ['A'], closed=['B'], finding_types={'A': 'evidence'})
+        message = self.blocked_stop()
+        self.assertIn('Insufficient evidence [A, C]', message)
+        self.assertNotIn('Environment blocker', message)
+        self.assertNotIn('Code defect', message)
+        self.review('code')
+        self.assertIn('Insufficient evidence [A, C]', self.blocked_stop())
+        self.review('code', closed=['A', 'C'])
+        self.assertIn('VERIFIED', self.event('Stop')['systemMessage'])
+
+    def test_recovery_rejects_invalid_finding_types(self):
+        self.prepare()
+        self.action('check')
+        before = self.state()['reviews']
+        for kind, verdict, fields in [('code', 'PASS', {}), ('plan', 'BLOCKED', {'A': 'code'}),
+                                      ('code', 'BLOCKED', ['A']), ('code', 'BLOCKED', {'A': 'other'}),
+                                      ('code', 'BLOCKED', {'B': 'code'})]:
+            with self.subTest(fields=fields):
+                result = self.review(kind, verdict, ['A'] if verdict == 'BLOCKED' else [], finding_types=fields)
+                self.assertIn('rejected', str(result))
+                self.assertEqual(self.state()['reviews'], before)
+
+    def test_recovery_damaged_classification_preserves_block(self):
+        self.prepare()
+        self.action('check')
+        self.review('code', 'BLOCKED', ['A'])
+        for damaged in (None, [], {'A': []}, {'A': 'unexpected'}):
+            with self.subTest(damaged=damaged):
+                with g.Store(self.states, self.session).locked() as state:
+                    state['reviews'][-1]['finding_types'] = damaged
+                self.assertIn('Unclassified findings [A]', str(self.action('status')['missing']))
+                self.assertIn('Unclassified findings [A]', self.blocked_stop())
+
     def test_same_failure_after_retry_does_not_rearm_automatic_recovery(self):
         self.prepare()
         self.set_checks([sys.executable, '-c', 'raise SystemExit(7)'])
@@ -2017,7 +2090,10 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(self.event('Stop')['decision'], 'block')
         self.action('check')
         self.assertNotEqual(self.state()['test']['run'], first_run)
-        self.assertIn('failed (exit code 7)', self.stop_without_recovery())
+        message = self.stop_without_recovery()
+        self.assertIn('failed (exit code 7)', message)
+        self.assertNotIn('Code defect', message)
+        self.assertNotIn('Environment blocker', message)
         self.assertEqual(self.state()['attempts'], 1)
 
     def test_incomplete_damaged_and_cross_run_logs_block_review_and_stop(self):

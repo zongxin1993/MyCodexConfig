@@ -536,14 +536,14 @@ def check_log_outcome(test, store, worktree, checks, *, complete):
         return None
     if not logs or log_exit != code or (code == 0 and count is not None and len(logs) != count):
         raise ValueError('Incomplete or inconsistent check logs')
-    return code, timed_out
+    return code, timed_out, value['output']
 
 
 def check_reasons(state, store, sid):
     return check_evidence(state, store, sid, current_checks(state))
 
 
-def check_evidence(state, store, sid, checks):
+def check_evidence(state, store, sid, checks, *, guidance=None):
     rerun = 'run approved checks on current source using guard check'
     test = state.get('test')
     if not test:
@@ -567,7 +567,7 @@ def check_evidence(state, store, sid, checks):
         return reasons
     if outcome is None:
         return [rerun + ': check execution did not complete']
-    code, timed_out = outcome
+    code, timed_out, output = outcome
     if not code:
         return []
     command = f'check {len(test["logs"])}'
@@ -575,6 +575,11 @@ def check_evidence(state, store, sid, checks):
         return [f'{command} timed out (exit code {code}); {rerun}']
     if code == 124 and timed_out is None:
         return [f'{command} failed (exit code 124, timeout unconfirmed in legacy log); {rerun}']
+    # Only inspect the validated failing log. Never interpolate tool output into a prompt.
+    if guidance is not None and re.search(
+            r'(?m)^Error response from daemon: network [A-Za-z0-9_.-]+ not found\r?$', output):
+        guidance.append('Environment blocker: check reported a missing Docker network. '
+                        'Confirm the intended environment and request authorization before changing it')
     return [f'{command} failed (exit code {code}); {rerun}']
 
 
@@ -596,7 +601,32 @@ def historical_receipt_errors(state):
     return []
 
 
-def completion_reasons(state, store, sid):
+FINDING_GUIDANCE = {
+    'code': 'Code defect [{}]: repair and retest',
+    'environment': 'Environment blocker [{}]: confirm prerequisites and rerun in the authorized environment',
+    'evidence': 'Insufficient evidence [{}]: collect the missing verification results',
+}
+
+
+def finding_guidance(reviews, openers):
+    groups = {}
+    for review in reviews:
+        if review['kind'] != 'code':
+            continue
+        types = review.get('finding_types')
+        for finding in review['findings']:
+            if openers.get(finding) == review['request']:
+                category = types.get(finding) if isinstance(types, dict) else None
+                if not isinstance(category, str) or category not in FINDING_GUIDANCE:
+                    category = None
+                groups.setdefault(category, set()).add(finding)
+    neutral = 'Unclassified findings [{}]: inspect the independent review before deciding what to change'
+    return [FINDING_GUIDANCE.get(category, neutral).format(', '.join(sorted(ids)))
+            for category, ids in groups.items()]
+
+
+def completion_reasons(state, store, sid, *, recovery_basis=None):
+    guidance = []
     if historical(state):
         errors = historical_receipt_errors(state)
         if errors:
@@ -608,7 +638,7 @@ def completion_reasons(state, store, sid):
         return pending(state)
     else:
         reasons = pending(state)
-        check_problems = check_reasons(state, store, sid)
+        check_problems = check_evidence(state, store, sid, current_checks(state), guidance=guidance)
     reasons.extend(check_problems)
     plan = state.get('plan', {}).get('hash')
     test = state.get('test', {})
@@ -621,10 +651,18 @@ def completion_reasons(state, store, sid):
     elif (check_problems or not current or current[-1]['verdict'] != 'PASS'
           or current[-1].get('check_logs') != digest(test.get('logs'))):
         reasons.append('obtain independent code review on current source')
-    opened = open_findings(reviews, 'code')
+    opened = finding_openers(reviews, 'code')
+    if recovery_basis is not None:
+        # Preserve pre-upgrade retry keys. A wording change is not new evidence.
+        recovery_basis.extend(reasons)
+        if opened:
+            recovery_basis.append('repair, retest and independently close findings: ' + ','.join(sorted(opened)))
+    if check_problems and state.get('test', {}).get('status') != 'running':
+        guidance.append('Insufficient evidence: a complete successful run of the approved checks is required')
     if opened:
-        reasons.append('repair, retest and independently close findings: ' + ','.join(sorted(opened)))
-    return reasons
+        guidance.extend(finding_guidance(reviews, opened))
+        guidance.append('After successful checks, independently close findings: ' + ','.join(sorted(opened)))
+    return reasons + guidance
 
 
 def base_context(state, directory):
@@ -640,6 +678,7 @@ def base_context(state, directory):
             'the exact task_name returned and include the review nonce in the instructions. '
             'Independent reviewer final line protocol: MYCODEX_REVIEW followed by JSON with request=nonce, kind=plan|code, '
             'subject=current plan hash|source snapshot, verdict=PASS|BLOCKED, findings=[stable IDs], closed=[IDs]. '
+            'Only BLOCKED code reviews may add finding_types mapping open IDs to code, environment or evidence. '
             'With current successful checks, a BLOCKED code review may close verified prior findings while reporting other open IDs. '
             'Reviewer must read actual plan/source/tests and codex-quality-review; never merely echo this protocol. '
             'Approval requires the direct user prompt: approve plan <current plan hash>. '
@@ -887,6 +926,12 @@ def validate_review(value):
         if not isinstance(value[k], list) or len(value[k]) > 100 or any(not isinstance(x, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', x) for x in value[k]):
             raise ValueError('Invalid finding IDs')
     if value['verdict'] == 'PASS' and value['findings']: raise ValueError('PASS cannot contain open findings')
+    if 'finding_types' in value:
+        types = value['finding_types']
+        if (value['kind'] != 'code' or value['verdict'] != 'BLOCKED' or not isinstance(types, dict)
+                or not types.keys() <= set(value['findings'])
+                or any(not isinstance(t, str) or t not in FINDING_GUIDANCE for t in types.values())):
+            raise ValueError('Invalid finding types')
     if value['verdict'] == 'BLOCKED':
         if not value['findings']:
             raise ValueError('BLOCKED requires open findings')
@@ -905,7 +950,8 @@ def receipt(state, event, store):
     lines = text.strip().splitlines()
     if not lines or not lines[-1].startswith(REVIEW_PREFIX): return
     value = decode_json(lines[-1][len(REVIEW_PREFIX):])
-    if not isinstance(value, dict) or set(value) != RECEIPT_KEYS: raise ValueError('Invalid reviewer receipt')
+    if not isinstance(value, dict) or set(value) - {'finding_types'} != RECEIPT_KEYS:
+        raise ValueError('Invalid reviewer receipt')
     validate_review(value)
     expected = state.get('plan', {}).get('hash') if value['kind'] == 'plan' else source_id(state)
     if not plan_current(state) or value['subject'] != expected: raise ValueError('Review has stale subject')
@@ -1164,7 +1210,8 @@ def prompt_intent(prompt):
 
 def stop(state, store):
     sid = current_source(state)
-    reasons = completion_reasons(state, store, sid)
+    recovery_basis = []
+    reasons = completion_reasons(state, store, sid, recovery_basis=recovery_basis)
     if historical(state):
         result = 'BLOCKED: ' + '; '.join(reasons) if reasons else 'evidence intact'
         return {'systemMessage': '[MyCodexConfig guard] historical verification only: ' + result}
@@ -1182,7 +1229,7 @@ def stop(state, store):
         return blocked
 
     # Evidence and diagnostics survive redelivery. Request and run IDs alone show no progress.
-    key = digest([plan, state.get('worktree'), sid, reasons])
+    key = digest([plan, state.get('worktree'), sid, recovery_basis])
     # A previous version recorded attempts without the evidence that triggered them.
     attempted = state.setdefault('recovery_attempted', [key] if state['attempts'] else [])
     if key in attempted or state['attempts'] >= 2:

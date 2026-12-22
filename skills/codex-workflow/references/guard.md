@@ -24,7 +24,7 @@ For a substantive development task:
 3. Present the concrete plan, checks and returned plan digest to the user. The guard recognizes only an entire direct user prompt `批准计划 <sha256>` or `approve plan <sha256>`. A quoted approval, a recovery message, test fixture text and the coordinator's own statement cannot approve the plan. Changed plan or checks require approval of the new digest.
 4. Call `review-request --kind plan`, then dispatch a fresh independent reviewer with that exact nonce, current subject digest, actual files and codex-quality-review. For the collaboration tool, use the returned `task_name` exactly and `fork_turns="none"`; carry the nonce separately in the reviewer instructions. Preserve the native dispatch receipt. Unknown or unmatched identities cannot establish independent review.
 5. Implement only in the bound worktree. Run the recorded commands with `check`. Keep original output and exit codes. This is an engineering evidence helper, not a sandbox. Checks must exercise the requirements and use the repository's native verification rules.
-6. Call `review-request --kind code` after current checks pass. Guard attempts OCR delegate automatically. Include the request's `ocr` status, record path and digest or reason in the reviewer handoff. Dispatch independent review of actual current source and test evidence. Findings need stable IDs. Give each finding back to the implementer, repair, rerun affected checks, and obtain current independent re-review closing the IDs. Do not reuse an older PASS after source, plan or check changes.
+6. Call `review-request --kind code` after current checks pass. Guard attempts OCR delegate automatically. Include the request's `ocr` status, record path and digest or reason in the reviewer handoff. Dispatch independent review of actual current source and test evidence. Findings need stable IDs. Address each finding according to its cause, rerun approved checks, and obtain current independent re-review closing the IDs. Do not reuse an older PASS after source, plan or check changes.
 7. Inspect `status` before delivery. Report missing evidence; only actual VERIFIED state supports guarded completion. A stopped turn alone does not prove acceptance. Bounded automatic recovery cannot approve plans, impersonate review or bypass missing permissions/MCP. Respect pause and interruption.
 
 Reviewer final line (after substantive review, never echo without reviewing):
@@ -32,6 +32,14 @@ Reviewer final line (after substantive review, never echo without reviewing):
 ```text
 MYCODEX_REVIEW {"request":"<nonce>","kind":"plan|code","subject":"<current digest>","verdict":"PASS|BLOCKED","findings":[],"closed":[]}
 ```
+
+Only a `BLOCKED` code review may add an optional `finding_types` object. For example, with `"findings":["F1","F2","F3"]`, include `"finding_types":{"F1":"code","F2":"environment","F3":"evidence"}`. Use only IDs in this receipt's open findings. Explain each classification in the review.
+
+- Use `code` for a confirmed defect that needs repair and retesting.
+- Use `environment` for unavailable prerequisites. Confirm the intended environment and obtain authorization before changing it.
+- Use `evidence` for a missing demonstration or verification result. Collect the missing evidence and rerun the approved checks.
+
+Omit a classification when the cause is unknown. Guard keeps untyped IDs open and directs the implementer to the review. A validated failing check that reports a missing Docker network also produces an environment hint. The hint and reviewer classifications affect only the displayed guidance. Neither grants permission, closes findings, resets retry limits or substitutes for a successful check run.
 
 Findings and closures refer to concrete issues explained above that line. In a `BLOCKED` code re-review, list remaining issues in `findings` and any previously open issues independently verified as fixed in `closed`. The lists must be disjoint. Closing code findings requires the same successful check evidence bound to the review request. The task still requires a current `PASS` code review and no open findings to reach `VERIFIED`. A `BLOCKED` plan review records open findings only. Older receipts without recorded closures still need a re-review to close their findings.
 
